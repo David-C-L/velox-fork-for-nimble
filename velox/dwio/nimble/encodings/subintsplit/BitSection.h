@@ -107,6 +107,13 @@ struct SectionPlan {
   /// nested encoding selection makes the final choice at encode time.
   EncodingType encoding{EncodingType::Trivial};
 
+  /// Evaluation only. When set, the encoder stores this section as its raw
+  /// narrowed values (Trivial, then whatever compressor the section's stream
+  /// is given) instead of running section selection on it. Set only where
+  /// SelectorConfig::sectionChoicePricer priced the raw option below the
+  /// encoded one; false in every other plan, which leaves encoding unchanged.
+  bool storeRaw{false};
+
   /// Total bits to store this section, weighted by decode cost if requested.
   double cost{0.0};
   /// Estimated size alone, in bits; equals `cost` unless decode was weighted.

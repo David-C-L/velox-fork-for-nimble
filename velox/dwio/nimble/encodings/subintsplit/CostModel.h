@@ -926,6 +926,10 @@ struct SectionCost {
   /// A trimmed constant edge: it pays no section penalty, and the varying
   /// range after it is priced as the first section, as when it is padded on.
   bool trimmedEdge{false};
+  /// Evaluation only: the section is to be stored as its raw narrowed values
+  /// (Trivial) rather than by section selection. Set only by
+  /// SelectorConfig::sectionChoicePricer; see SectionPlan::storeRaw.
+  bool storeRaw{false};
 };
 
 /// Prices `allowed` on size and decode together and returns the cheapest

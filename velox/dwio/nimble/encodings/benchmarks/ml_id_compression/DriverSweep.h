@@ -291,7 +291,8 @@ inline subintsplit::SectionCandidates sectionCandidatesFlag() {
 
 /// Applies the split planner's ablation flags, --mlidc_sis_split_penalty,
 /// --mlidc_sis_cost_model_v2, --mlidc_sis_section_candidates,
-/// --mlidc_sis_planner_samples and --mlidc_sis_openzl_pricing. Their defaults leave the tuning as the library
+/// --mlidc_sis_planner_samples and --mlidc_sis_openzl_pricing (and its best_of
+/// mode). Their defaults leave the tuning as the library
 /// builds it.
 inline void applyPlannerFlags(subintsplit::TuningConfig& tuning) {
   tuning.selector.splitPenalty = FLAGS_mlidc_sis_split_penalty;
@@ -309,6 +310,8 @@ inline void applyPlannerFlags(subintsplit::TuningConfig& tuning) {
         *graph,
         FLAGS_mlidc_sis_openzl_pricing_amortise_header);
   }
+  // best_of is installed by makeTargetOrSkip, once the options it prices
+  // sections with are final.
 }
 
 /// Encodes data with one encoder, or returns nullptr after writing a skip row.
@@ -373,6 +376,18 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
   options.subIntSplit.estimateBitFlipScreen =
       FLAGS_mlidc_sis_estimate_bitflip_screen;
   applyUpstreamFeatures(FLAGS_mlidc_sis_upstream_features, options, tuning);
+  // --mlidc_sis_openzl_pricing=best_of prices a section's encoded option with
+  // the options the encoder hands that section, so it is installed only now
+  // that options and tuning are final. Leaves sectionSizePricer empty.
+  if (FLAGS_mlidc_sis_openzl_pricing == kOpenZLBestOf) {
+    installOpenZLBestOfPricer(
+        tuning.selector,
+        options,
+        tuning,
+        FLAGS_mlidc_sis_openzl_pricing_amortise_header,
+        parseEncodedHeaderModel(FLAGS_mlidc_sis_openzl_best_of_encoded_header));
+    installPlanPrinter(tuning.selector);
+  }
   // Which arm is being built is known here, so the encode cache reads it from
   // here rather than threading it through every encode signature.
   setCacheContext(encoder.name);

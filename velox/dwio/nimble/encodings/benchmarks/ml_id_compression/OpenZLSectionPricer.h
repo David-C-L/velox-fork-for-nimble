@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -142,10 +143,16 @@ inline size_t sectionCompressedBytes(
   }
 }
 
-/// Parses --mlidc_sis_openzl_pricing. Empty or "off" disables.
+/// --mlidc_sis_openzl_pricing=best_of: prices each section as the cheaper of
+/// the nimble pricer above (raw) and the section encoded by section selection
+/// with its streams compressed by the same OpenZL compressor (encoded).
+inline constexpr std::string_view kOpenZLBestOf{"best_of"};
+
+/// Parses --mlidc_sis_openzl_pricing. Empty, "off" and "best_of" (installed
+/// by installOpenZLBestOfPricer instead) give nullopt.
 inline std::optional<OpenZLPricerGraph> parseOpenZLPricerGraph(
     const std::string& name) {
-  if (name.empty() || name == "off") {
+  if (name.empty() || name == "off" || name == kOpenZLBestOf) {
     return std::nullopt;
   }
   if (name == "nimble") {
@@ -153,7 +160,8 @@ inline std::optional<OpenZLPricerGraph> parseOpenZLPricerGraph(
   }
   NIMBLE_CHECK(
       name == "select_numeric",
-      "--mlidc_sis_openzl_pricing must be off, nimble or select_numeric: {}",
+      "--mlidc_sis_openzl_pricing must be off, nimble, select_numeric or "
+      "best_of: {}",
       name);
   return OpenZLPricerGraph::kSelectNumeric;
 }
@@ -205,6 +213,174 @@ inline void installOpenZLSectionPricer(
                                       ? "openzl_nimble"
                                       : "openzl_select_numeric") +
       (amortiseHeader ? "" : "_noamort");
+}
+
+/// What a section's sampled values encode to under section selection, with
+/// every stream compressed by Nimble's OpenZL compressor: the bytes and the
+/// encoding selection picked for the section itself.
+struct EncodedSectionBytes {
+  size_t bytes{0};
+  EncodingType encoding{EncodingType::Trivial};
+};
+
+/// Narrows `values` to U, as SubIntSplit stores a section, and encodes them
+/// exactly as the realNested write path encodes a section: the nested policy
+/// BenchEncodingSelectionPolicy hands a SubIntSplit section (realNested
+/// selection, OpenZL on every stream, --mlidc_sis_allowed_encodings and
+/// --mlidc_sis_withdraw_nested_encodings honoured), the section options the
+/// encoder passes, and EncodingFactory::encode, as encodeNested does.
+template <typename U>
+EncodedSectionBytes encodedSectionBytes(
+    std::span<const uint64_t> values,
+    const Encoding::Options& sectionOptions) {
+  std::vector<U> narrowed(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    narrowed[i] = static_cast<U>(values[i]);
+  }
+  const std::span<const U> data(narrowed.data(), narrowed.size());
+  BenchEncodingSelectionPolicy<uint64_t> parent{
+      CompressionType::OpenZL, /*realNestedSelection=*/true};
+  auto policy = std::unique_ptr<EncodingSelectionPolicy<U>>(
+      static_cast<EncodingSelectionPolicy<U>*>(
+          parent
+              .template create<U>(
+                  EncodingType::SubIntSplit, NestedEncodingIdentifier{0})
+              .release()));
+  // Selects and encodes as EncodingSelection::encodeNested does.
+  Buffer buffer{pricerPool()};
+  const auto encoded = EncodingFactory::encode<U>(
+      std::move(policy), data, buffer, sectionOptions);
+  return {encoded.size(), EncodingPrefix::encodingType(encoded)};
+}
+
+inline EncodedSectionBytes encodedSectionBytesAt(
+    std::span<const uint64_t> values,
+    int bitWidth,
+    const Encoding::Options& sectionOptions) {
+  switch (pricerStorageBytes(bitWidth)) {
+    case 1:
+      return encodedSectionBytes<uint8_t>(values, sectionOptions);
+    case 2:
+      return encodedSectionBytes<uint16_t>(values, sectionOptions);
+    case 4:
+      return encodedSectionBytes<uint32_t>(values, sectionOptions);
+    default:
+      return encodedSectionBytes<uint64_t>(values, sectionOptions);
+  }
+}
+
+/// How the encoded option's fixed bytes (encoding headers, one OpenZL frame
+/// per stream, a dictionary that has stopped growing) are told apart from
+/// the bytes that grow with the rows.
+enum class EncodedHeaderModel {
+  /// Encoded at the whole sample and at its first half: a + b * rows through
+  /// both points, a (clamped to [0, min of the two]) charged once per stream
+  /// and the rest scaled. The default.
+  kAffine,
+  /// No fixed part: the sample's whole encoding is scaled to the stream.
+  kScale,
+};
+
+inline EncodedHeaderModel parseEncodedHeaderModel(const std::string& name) {
+  if (name == "scale") {
+    return EncodedHeaderModel::kScale;
+  }
+  NIMBLE_CHECK(
+      name == "affine",
+      "--mlidc_sis_openzl_best_of_encoded_header must be affine or scale: {}",
+      name);
+  return EncodedHeaderModel::kAffine;
+}
+
+/// Installs the best-of pricer on `cfg` (--mlidc_sis_openzl_pricing=best_of):
+/// each candidate section is priced as the cheaper of
+///   raw      the nimble pricer above, exactly as installOpenZLSectionPricer
+///            builds it (Arm B's price), and
+///   encoded  encodedSectionBytesAt on the same sample values, its fixed
+///            bytes separated from the per-row ones by `headerModel`,
+/// and the plan records which won (SectionPlan::storeRaw), so the encoder
+/// stores raw-priced sections Trivial and selects the rest as usual.
+/// `options` and `tuning` give the section options the encoder passes
+/// (sectionEncodingOptions); `amortiseHeader` is the raw pricer's.
+inline void installOpenZLBestOfPricer(
+    subintsplit::SelectorConfig& cfg,
+    const Encoding::Options& options,
+    const subintsplit::TuningConfig& tuning,
+    bool amortiseHeader,
+    EncodedHeaderModel headerModel) {
+  subintsplit::SelectorConfig rawConfig;
+  installOpenZLSectionPricer(
+      rawConfig, OpenZLPricerGraph::kNimble, amortiseHeader);
+  auto raw = std::move(rawConfig.sectionSizePricer);
+  const Encoding::Options sectionOptions =
+      subintsplit::sectionEncodingOptions(options, tuning);
+  cfg.sectionSizePricer = {};
+  cfg.sectionChoicePricer =
+      [raw = std::move(raw), sectionOptions, headerModel](
+          std::span<const uint64_t> values,
+          int bitWidth,
+          size_t fullCount) -> subintsplit::SectionChoice {
+    // Counts this cell's call and times the raw price itself.
+    const double rawBits = raw(values, bitWidth, fullCount);
+    const auto start = std::chrono::steady_clock::now();
+    const auto whole = encodedSectionBytesAt(values, bitWidth, sectionOptions);
+    const double wholeBytes = static_cast<double>(whole.bytes);
+    double fixedBytes = 0.0;
+    if (headerModel == EncodedHeaderModel::kAffine && values.size() >= 2) {
+      const double halfBytes = static_cast<double>(
+          encodedSectionBytesAt(
+              values.first(values.size() / 2), bitWidth, sectionOptions)
+              .bytes);
+      fixedBytes = std::clamp(
+          2.0 * halfBytes - wholeBytes,
+          0.0,
+          std::min(halfBytes, wholeBytes));
+    }
+    const double sampleRows = static_cast<double>(values.size());
+    const double streamRows =
+        static_cast<double>(std::max<size_t>(fullCount, values.size()));
+    // Scaled by streamRows / sampleRows afterwards, so the fixed part is
+    // charged once per stream.
+    const double encodedBits = 8.0 *
+        ((wholeBytes - fixedBytes) + fixedBytes * sampleRows / streamRows);
+    sectionPricerStats().nanos.fetch_add(
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count()),
+        std::memory_order_relaxed);
+    if (rawBits <= encodedBits) {
+      return {
+          .sizeBits = rawBits,
+          .encoding = EncodingType::Trivial,
+          .storeRaw = true};
+    }
+    return {
+        .sizeBits = encodedBits, .encoding = whole.encoding, .storeRaw = false};
+  };
+  cfg.sectionSizePricerName = std::string("openzl_best_of") +
+      (amortiseHeader ? "" : "_noamort") +
+      (headerModel == EncodedHeaderModel::kScale ? "_encscale" : "");
+}
+
+/// Prints each plan the encoder is about to write, one line per plan:
+/// "[sis-plan] frame=<0|1> <start>-<end>:raw|enc(<sample pick>);...".
+/// enc(...) names the encoding selection picked on the planner sample; the
+/// encoding written is the full column's own selection (see the dump).
+inline void installPlanPrinter(subintsplit::SelectorConfig& cfg) {
+  cfg.planObserver = [](std::span<const subintsplit::SectionPlan> plan,
+                        bool rowFrame) {
+    std::string line;
+    for (const auto& section : plan) {
+      line += (line.empty() ? "" : ";") + std::to_string(section.bitStart) +
+          "-" + std::to_string(section.bitEnd) + ":" +
+          (section.storeRaw
+               ? std::string("raw")
+               : "enc(" + std::string(nimble::toString(section.encoding)) + ")");
+    }
+    std::cout << "  [sis-plan] frame=" << (rowFrame ? 1 : 0) << " " << line
+              << "\n";
+  };
 }
 
 } // namespace facebook::nimble::mlidc

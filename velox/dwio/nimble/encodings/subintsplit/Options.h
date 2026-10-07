@@ -153,6 +153,12 @@ struct Options {
   /// only where sectionSelection is set. See SectionCandidates.
   SectionCandidates sectionCandidates{SectionCandidates::kDefault};
 
+  /// Evaluation only: holds this section to Trivial, i.e. its raw narrowed
+  /// values, ahead of sectionCandidates. Set by the SubIntSplit encoder on
+  /// the one section whose SectionPlan::storeRaw is set; applies only where
+  /// sectionSelection is set. False, the default, leaves selection unchanged.
+  bool storeSectionRaw{false};
+
   /// How much a section's decode cost counts against its encoded size, in
   /// bytes of encoded size per nanosecond per row of decode. Zero is
   /// size-only selection. See DecodeCost.h for the per-encoding rates.

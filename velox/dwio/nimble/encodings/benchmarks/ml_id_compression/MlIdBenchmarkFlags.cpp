@@ -125,13 +125,25 @@ DEFINE_string(
     "--mlidc_substream_compression=OpenZL gives a Trivial section's stream; "
     "select_numeric prices with OpenZL's select_numeric graph, the openzl/auto "
     "arm's. Applies to every SIS arm; pair it with SIS/trivial and "
-    "--mlidc_substream_compression=OpenZL for the OpenZL-aware split.");
+    "--mlidc_substream_compression=OpenZL for the OpenZL-aware split. "
+    "best_of (SelectorConfig::sectionChoicePricer) prices each section as the "
+    "cheaper of nimble's raw price and the section encoded by section "
+    "selection with OpenZL on its streams, and stores each planned section "
+    "the way that won; pair it with SIS/realNested and "
+    "--mlidc_substream_compression=OpenZL.");
 DEFINE_bool(
     mlidc_sis_openzl_pricing_amortise_header,
     true,
     "With --mlidc_sis_openzl_pricing, charges an OpenZL frame's fixed header "
     "once per stream rather than scaling it from the sample with the rest of "
     "the section's bytes.");
+DEFINE_string(
+    mlidc_sis_openzl_best_of_encoded_header,
+    "affine",
+    "With --mlidc_sis_openzl_pricing=best_of, how the encoded option's fixed "
+    "bytes are charged: affine (the default) fits a + b * rows through the "
+    "encodings of the whole sample and its first half and charges a once per "
+    "stream; scale scales the sample's whole encoding to the stream.");
 DEFINE_bool(
     mlidc_sis_row_frame,
     true,

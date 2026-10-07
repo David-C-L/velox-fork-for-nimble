@@ -211,6 +211,12 @@ void applySectionCandidates(
     std::vector<std::pair<EncodingType, float>>& candidates,
     const Encoding::Options& options,
     bool rowAddressed = true) {
+  // A section the planner chose to store raw (SectionPlan::storeRaw).
+  if (options.subIntSplit.sectionSelection &&
+      options.subIntSplit.storeSectionRaw) {
+    candidates.assign(1, {EncodingType::Trivial, 1.0f});
+    return;
+  }
   const auto setting = options.subIntSplit.sectionCandidates;
   if (!options.subIntSplit.sectionSelection ||
       setting == subintsplit::SectionCandidates::kDefault) {

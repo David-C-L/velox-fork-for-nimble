@@ -36,8 +36,9 @@ DEFINE_int32(
     0,
     "When positive, times choosing a split on each dataset's values, as "
     "SubIntSplitEncoding::costPlanningSample and the DP do it (sample, cost "
-    "grid, DP), this many times each with the default cost models and with "
-    "the nimble OpenZL section pricer, and prints the median and both plans. "
+    "grid, DP), this many times each with the default cost models, the "
+    "nimble OpenZL section pricer and the best_of pricer, and prints the "
+    "median and each plan. "
     "Covers one planned stream; the encoder plans the row-frame residuals as "
     "well where a line frame fits. Untimed relative to the size columns.");
 
@@ -62,7 +63,16 @@ void timePlanner(const Vector<Elem>& data, const std::string& name) {
   subintsplit::TuningConfig priced = base;
   installOpenZLSectionPricer(
       priced.selector, OpenZLPricerGraph::kNimble, /*amortiseHeader=*/true);
-  for (const auto* tuning : {&base, &priced}) {
+  // The best-of pricer (--mlidc_sis_openzl_pricing=best_of) as the encode
+  // installs it: driver-default options, the affine encoded header.
+  subintsplit::TuningConfig bestOf = base;
+  installOpenZLBestOfPricer(
+      bestOf.selector,
+      nimble::Encoding::Options{},
+      bestOf,
+      /*amortiseHeader=*/true,
+      parseEncodedHeaderModel(FLAGS_mlidc_sis_openzl_best_of_encoded_header));
+  for (const auto* tuning : {&base, &priced, &bestOf}) {
     std::vector<double> ms;
     std::string plan;
     for (int rep = 0; rep < FLAGS_mlidc_sis_time_planner_reps; ++rep) {
@@ -81,13 +91,18 @@ void timePlanner(const Vector<Elem>& data, const std::string& name) {
       for (const auto& section : result.sections) {
         plan += (plan.empty() ? "" : ";") + std::to_string(section.bitStart) +
             "-" + std::to_string(section.bitEnd);
+        if (tuning->selector.sectionChoicePricer) {
+          plan += section.storeRaw ? ":raw" : ":enc";
+        }
       }
     }
     std::sort(ms.begin(), ms.end());
     std::cout << "  [planner-time] " << name
               << " samples=" << tuning->sampler.maxSamples << " pricer="
-              << (tuning->selector.sectionSizePricer ? "openzl_nimble"
-                                                     : "default")
+              << (tuning->selector.sectionChoicePricer ||
+                          tuning->selector.sectionSizePricer
+                      ? tuning->selector.sectionSizePricerName
+                      : std::string("default"))
               << " reps=" << ms.size() << " median_ms=" << ms[ms.size() / 2]
               << " min_ms=" << ms.front() << " plan=" << plan << "\n";
   }
