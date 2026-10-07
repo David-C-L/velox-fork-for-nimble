@@ -16,6 +16,7 @@
 
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iomanip>
@@ -30,11 +31,61 @@
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/ElemType.h"
 
 DEFINE_bool(dry_run, false, "Print sweep plan and exit");
+DEFINE_int32(
+    mlidc_sis_time_planner_reps,
+    0,
+    "When positive, times choosing a split on each dataset's values, as "
+    "SubIntSplitEncoding::costPlanningSample and the DP do it (sample, cost "
+    "grid, DP), this many times each with the default cost models and with "
+    "the nimble OpenZL section pricer, and prints the median and both plans. "
+    "Covers one planned stream; the encoder plans the row-frame residuals as "
+    "well where a line frame fits. Untimed relative to the size columns.");
 
 constexpr std::string_view kDriver = "bench_compression";
 
 namespace facebook::nimble::mlidc {
 namespace {
+
+template <typename Elem>
+void timePlanner(const Vector<Elem>& data, const std::string& name) {
+  using Encoding = SubIntSplitEncoding<Elem>;
+  using P = typename TypeTraits<Elem>::physicalType;
+  constexpr int kBits = static_cast<int>(sizeof(P) * 8);
+  const std::span<const P> values(
+      reinterpret_cast<const P*>(data.data()), data.size());
+  subintsplit::TuningConfig base;
+  subintsplit::TuningConfig priced = base;
+  installOpenZLSectionPricer(
+      priced.selector, OpenZLPricerGraph::kNimble, /*amortiseHeader=*/true);
+  for (const auto* tuning : {&base, &priced}) {
+    std::vector<double> ms;
+    std::string plan;
+    for (int rep = 0; rep < FLAGS_mlidc_sis_time_planner_reps; ++rep) {
+      const auto start = std::chrono::steady_clock::now();
+      std::vector<uint64_t> sample;
+      subintsplit::sampleIntoU64<P>(values, sample, tuning->sampler);
+      const auto cfg = Encoding::plannerSelectorConfig(*tuning, values.size());
+      const auto grid = subintsplit::buildRestrictedCostGrid(
+          sample, kBits, values.size(), tuning->allowedEncodings, cfg);
+      const auto result = subintsplit::selectSplitsOverGrid(grid, kBits, cfg);
+      ms.push_back(
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - start)
+              .count());
+      plan.clear();
+      for (const auto& section : result.sections) {
+        plan += (plan.empty() ? "" : ";") + std::to_string(section.bitStart) +
+            "-" + std::to_string(section.bitEnd);
+      }
+    }
+    std::sort(ms.begin(), ms.end());
+    std::cout << "  [planner-time] " << name << " pricer="
+              << (tuning->selector.sectionSizePricer ? "openzl_nimble"
+                                                     : "default")
+              << " reps=" << ms.size() << " median_ms=" << ms[ms.size() / 2]
+              << " min_ms=" << ms.front() << " plan=" << plan << "\n";
+  }
+}
 
 // The whole driver body, templated on the element type. main() picks the
 // type from --mlidc_dtype and dispatches here.
@@ -98,6 +149,11 @@ int runBenchmark() {
   for (const auto& ds : context.datasets) {
     std::cout << "== Dataset: " << ds.name << " ==\n";
     auto data = ds.generate(n, seed);
+    if constexpr (std::is_integral_v<Elem>) {
+      if (FLAGS_mlidc_sis_time_planner_reps > 0) {
+        timePlanner<Elem>(data, ds.name);
+      }
+    }
     const size_t rawBytes = static_cast<size_t>(n) * kElemSize;
 
     for (const auto& enc : context.encoders) {
