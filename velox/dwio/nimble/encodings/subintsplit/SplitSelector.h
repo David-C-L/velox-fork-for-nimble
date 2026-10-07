@@ -538,7 +538,11 @@ inline std::vector<SectionCost> buildSectionCostGrid(
   // arrival order and this path sorts. Falls back to the uncapped counting
   // path rather than asserting, since a caller sampling more than the cap is
   // not doing anything wrong.
-  const bool rangeCounts = numSamples <= MetricCollector::kUniqueCountCap;
+  // A section size pricer reads only the section's values, so the metrics
+  // the cost models need are not collected for it.
+  const bool priced = static_cast<bool>(cfg.sectionSizePricer);
+  const bool rangeCounts =
+      !priced && numSamples <= MetricCollector::kUniqueCountCap;
   std::optional<BitRangeCounter> counter;
   if (rangeCounts) {
     counter.emplace(samples);
@@ -578,7 +582,9 @@ inline std::vector<SectionCost> buildSectionCostGrid(
           bitWidth <= cfg.frequencyMetricsMaxWidth;
       const MetricFlags flags = wantFrequency ? allFlags : withoutFrequency;
       SectionMetrics metrics;
-      if (rangeCounts) {
+      if (priced) {
+        // Left empty; see SelectorConfig::sectionSizePricer.
+      } else if (rangeCounts) {
         metrics = collector.compute(
             segValues,
             flags,
