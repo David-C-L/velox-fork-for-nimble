@@ -309,6 +309,8 @@ inline void applyPlannerFlags(subintsplit::TuningConfig& tuning) {
         tuning.selector,
         *graph,
         FLAGS_mlidc_sis_openzl_pricing_amortise_header);
+    // Logs each priced plan; output only, bytes unchanged.
+    installPlanPrinter(tuning.selector);
   }
   // best_of is installed by makeTargetOrSkip, once the options it prices
   // sections with are final.

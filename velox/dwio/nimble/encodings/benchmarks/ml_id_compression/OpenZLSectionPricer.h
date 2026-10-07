@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -364,9 +365,11 @@ inline void installOpenZLBestOfPricer(
 }
 
 /// Prints each plan the encoder is about to write, one line per plan:
-/// "[sis-plan] frame=<0|1> <start>-<end>:raw|enc(<sample pick>);...".
+/// "[sis-plan] frame=<0|1> <start>-<end>:raw|enc(<sample pick>)~<bytes>;...".
 /// enc(...) names the encoding selection picked on the planner sample; the
 /// encoding written is the full column's own selection (see the dump).
+/// ~<bytes> is the planner's estimate of the section's full-stream bytes
+/// (SectionPlan::sizeCostBits / 8); 0 for a replayed plan.
 inline void installPlanPrinter(subintsplit::SelectorConfig& cfg) {
   cfg.planObserver = [](std::span<const subintsplit::SectionPlan> plan,
                         bool rowFrame) {
@@ -376,7 +379,11 @@ inline void installPlanPrinter(subintsplit::SelectorConfig& cfg) {
           "-" + std::to_string(section.bitEnd) + ":" +
           (section.storeRaw
                ? std::string("raw")
-               : "enc(" + std::string(nimble::toString(section.encoding)) + ")");
+               : "enc(" + std::string(nimble::toString(section.encoding)) +
+                   ")") +
+          "~" +
+          std::to_string(
+              static_cast<uint64_t>(std::llround(section.sizeCostBits / 8.0)));
     }
     std::cout << "  [sis-plan] frame=" << (rowFrame ? 1 : 0) << " " << line
               << "\n";
