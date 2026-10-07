@@ -54,6 +54,11 @@ void timePlanner(const Vector<Elem>& data, const std::string& name) {
   const std::span<const P> values(
       reinterpret_cast<const P*>(data.data()), data.size());
   subintsplit::TuningConfig base;
+  // The planner sample size the encode uses (--mlidc_sis_planner_samples).
+  if (FLAGS_mlidc_sis_planner_samples >= 0) {
+    base.sampler.maxSamples =
+        static_cast<size_t>(FLAGS_mlidc_sis_planner_samples);
+  }
   subintsplit::TuningConfig priced = base;
   installOpenZLSectionPricer(
       priced.selector, OpenZLPricerGraph::kNimble, /*amortiseHeader=*/true);
@@ -79,7 +84,8 @@ void timePlanner(const Vector<Elem>& data, const std::string& name) {
       }
     }
     std::sort(ms.begin(), ms.end());
-    std::cout << "  [planner-time] " << name << " pricer="
+    std::cout << "  [planner-time] " << name
+              << " samples=" << tuning->sampler.maxSamples << " pricer="
               << (tuning->selector.sectionSizePricer ? "openzl_nimble"
                                                      : "default")
               << " reps=" << ms.size() << " median_ms=" << ms[ms.size() / 2]
