@@ -100,6 +100,7 @@ DECLARE_string(mlidc_sis_section_candidates);
 DECLARE_int64(mlidc_sis_planner_samples);
 DECLARE_string(mlidc_sis_pinned_boundaries);
 DECLARE_string(mlidc_sis_pinned_label);
+DECLARE_bool(mlidc_sis_pinned_row_frame);
 DECLARE_bool(mlidc_dump_encoding);
 DECLARE_string(mlidc_encode_cache_dir);
 DECLARE_bool(mlidc_allow_delta_block);
@@ -2139,12 +2140,20 @@ std::vector<EncoderEntry<T>> buildDefaultEncoders() {
                           const Vector<T>& data,
                           const Encoding::Options& opts,
                           const subintsplit::TuningConfig& tuning) {
-        const EncodingLayout::Config config{{
+        std::unordered_map<std::string, std::string> pinned{
             {std::string(subintsplit::kSplitModeConfigKey),
              std::string(subintsplit::kSplitModePreserve)},
             {std::string(subintsplit::kSplitBoundariesConfigKey),
              FLAGS_mlidc_sis_pinned_boundaries},
-        }};
+        };
+        // A preserve-mode replay takes the fitted row frame only when the
+        // layout says the captured plan carried one.
+        if (FLAGS_mlidc_sis_pinned_row_frame) {
+          pinned.emplace(
+              std::string(subintsplit::kRowFrameConfigKey),
+              std::string(subintsplit::kRowFramePresent));
+        }
+        const EncodingLayout::Config config{std::move(pinned)};
         if (view) {
           auto impl = std::make_unique<
               NimbleViewBenchTargetImpl<SubIntSplitEncoding<T>>>();
