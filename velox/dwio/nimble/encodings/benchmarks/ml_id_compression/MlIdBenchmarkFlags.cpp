@@ -187,6 +187,12 @@ DEFINE_string(
     "pinned",
     "The variant column of the SIS/pinned arm, naming the pinned plan.");
 DEFINE_bool(
+    mlidc_sis_pinned_row_frame,
+    false,
+    "Whether the SIS/pinned arm replays its boundaries on the fitted row "
+    "frame's residuals, as a plan captured with a frame (the encoding tree's "
+    "rowFrame=) is replayed. False replays them on the values.");
+DEFINE_bool(
     mlidc_sis_cost_model_v2,
     false,
     "subintsplit::SelectorConfig::costModelV2: prices RLE and Dictionary "
