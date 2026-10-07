@@ -344,6 +344,9 @@ inline std::string cacheArmIdentity(
     id += "|sc" +
         std::to_string(static_cast<int>(tuning.sectionCandidates));
   }
+  if (selector.sectionSizePricer) {
+    id += "|szp:" + selector.sectionSizePricerName;
+  }
   // deltaZigzagAnchorStride is deliberately absent: no encoding here reads it,
   // and the build fingerprint covers it if that ever changes.
   return id;

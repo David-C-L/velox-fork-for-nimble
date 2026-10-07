@@ -21,9 +21,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -105,6 +107,20 @@ struct SelectorConfig {
   /// sample's adjacent pairs) instead of deltaCostBits. Off by default, which
   /// leaves every plan unchanged; SectionCandidates::kUnrestricted sets it.
   bool deltaCostModelV2{false};
+  /// Evaluation only. When set, every candidate section is priced by this
+  /// instead of by the closed-form cost models: it is handed the section's
+  /// right-aligned sample values, the section's bit width and the full
+  /// stream's row count, and returns the section's size in bits for the
+  /// sample, which the grid then scales to the full stream as it scales a
+  /// cost model's price. The section is assumed stored as its raw narrowed
+  /// values, so the cell names Trivial and carries no decode cost. The split
+  /// penalty, the grid layout (trimmed constant edges, boundary pruning) and
+  /// the DP are unchanged. Empty, the default, leaves every plan unchanged.
+  std::function<double(std::span<const uint64_t>, int, size_t)>
+      sectionSizePricer{};
+  /// Names sectionSizePricer for encode-cache keys and logs. Read only when
+  /// sectionSizePricer is set.
+  std::string sectionSizePricerName{};
 };
 
 /// Extra bits the DP charges each section after the first.
@@ -731,12 +747,25 @@ inline auto restrictedSectionCostFn(
           excluded = cfg.excludedEncodings,
           costModelV2 = cfg.costModelV2,
           sampleBlockSize = cfg.sampleBlockSize,
-          deltaCostModelV2 = cfg.deltaCostModelV2](
+          deltaCostModelV2 = cfg.deltaCostModelV2,
+          pricer = cfg.sectionSizePricer](
              const SectionMetrics& m,
              size_t numValues,
              size_t streamCount,
              int bitWidth,
              const std::vector<uint64_t>& segValues) noexcept {
+    if (pricer) {
+      // See SelectorConfig::sectionSizePricer.
+      SectionCost cell;
+      cell.sizeBits = pricer(
+          std::span<const uint64_t>(segValues.data(), segValues.size()),
+          bitWidth,
+          streamCount);
+      cell.weightedBits = cell.sizeBits;
+      cell.decodeNanosPerRow = 0.0;
+      cell.encoding = EncodingType::Trivial;
+      return cell;
+    }
     return bestSectionCost(
         m,
         numValues,

@@ -16,6 +16,7 @@
 
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
 
+#include <chrono>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
@@ -100,9 +101,24 @@ int runBenchmark() {
     const size_t rawBytes = static_cast<size_t>(n) * kElemSize;
 
     for (const auto& enc : context.encoders) {
+      sectionPricerStats().reset();
+      const auto encodeStart = std::chrono::steady_clock::now();
       auto target = makeTargetOrSkip<Elem>(enc, data, csv, kDriver, ds.name);
+      const double encodeMs = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() -
+                                  encodeStart)
+                                  .count();
       if (target == nullptr) {
         continue;
+      }
+      // Only --mlidc_sis_openzl_pricing makes calls; untimed context for the
+      // planning cost of the OpenZL-aware split, not a measurement loop.
+      if (const uint64_t calls = sectionPricerStats().calls.load()) {
+        std::cout << "  [openzl-pricer] " << enc.name << " calls=" << calls
+                  << " pricer_ms="
+                  << static_cast<double>(sectionPricerStats().nanos.load()) /
+                1e6
+                  << " encode_ms=" << encodeMs << "\n";
       }
 
       if (FLAGS_mlidc_dump_encoding) {

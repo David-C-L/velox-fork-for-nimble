@@ -33,6 +33,7 @@
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/ElemType.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/MeasureLoop.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/OpenZLBenchTarget.h"
+#include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/OpenZLSectionPricer.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/ResultWriter.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/Validation.h"
 
@@ -289,8 +290,8 @@ inline subintsplit::SectionCandidates sectionCandidatesFlag() {
 }
 
 /// Applies the split planner's ablation flags, --mlidc_sis_split_penalty,
-/// --mlidc_sis_cost_model_v2, --mlidc_sis_section_candidates and
-/// --mlidc_sis_planner_samples. Their defaults leave the tuning as the library
+/// --mlidc_sis_cost_model_v2, --mlidc_sis_section_candidates,
+/// --mlidc_sis_planner_samples and --mlidc_sis_openzl_pricing. Their defaults leave the tuning as the library
 /// builds it.
 inline void applyPlannerFlags(subintsplit::TuningConfig& tuning) {
   tuning.selector.splitPenalty = FLAGS_mlidc_sis_split_penalty;
@@ -300,6 +301,13 @@ inline void applyPlannerFlags(subintsplit::TuningConfig& tuning) {
   if (FLAGS_mlidc_sis_planner_samples >= 0) {
     tuning.sampler.maxSamples =
         static_cast<size_t>(FLAGS_mlidc_sis_planner_samples);
+  }
+  // Off by default, which leaves sectionSizePricer empty.
+  if (const auto graph = parseOpenZLPricerGraph(FLAGS_mlidc_sis_openzl_pricing)) {
+    installOpenZLSectionPricer(
+        tuning.selector,
+        *graph,
+        FLAGS_mlidc_sis_openzl_pricing_amortise_header);
   }
 }
 
