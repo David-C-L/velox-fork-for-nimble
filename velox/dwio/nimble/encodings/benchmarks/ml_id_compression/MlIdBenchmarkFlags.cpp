@@ -138,6 +138,22 @@ DEFINE_bool(
     "once per stream rather than scaling it from the sample with the rest of "
     "the section's bytes.");
 DEFINE_string(
+    mlidc_sis_openzl_extrapolate,
+    "off",
+    "With --mlidc_sis_openzl_pricing (nimble, select_numeric or best_of), "
+    "how a section's OpenZL size is carried from the planner sample to the "
+    "stream: off (the default) scales it by rows / sample; linear fits "
+    "a + b * n and power fits c * n^alpha (alpha in (0, 1]) through the "
+    "section's size at --mlidc_sis_openzl_extrapolate_n1 rows (every k-th "
+    "block of the planner sample) and at the planner sample "
+    "(--mlidc_sis_planner_samples), and predicts it at the stream's rows. "
+    "Applies to the raw and the encoded price alike.");
+DEFINE_int64(
+    mlidc_sis_openzl_extrapolate_n1,
+    2048,
+    "The smaller sample of --mlidc_sis_openzl_extrapolate, in rows. Needs a "
+    "planner sample at least twice as large; otherwise the price is scaled.");
+DEFINE_string(
     mlidc_sis_openzl_best_of_encoded_header,
     "scale",
     "With --mlidc_sis_openzl_pricing=best_of, how the encoded option's fixed "

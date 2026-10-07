@@ -308,7 +308,8 @@ inline void applyPlannerFlags(subintsplit::TuningConfig& tuning) {
     installOpenZLSectionPricer(
         tuning.selector,
         *graph,
-        FLAGS_mlidc_sis_openzl_pricing_amortise_header);
+        FLAGS_mlidc_sis_openzl_pricing_amortise_header,
+        extrapolationFromFlags(tuning.sampler.blockSize));
     // Logs each priced plan; output only, bytes unchanged.
     installPlanPrinter(tuning.selector);
   }
@@ -387,7 +388,8 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
         options,
         tuning,
         FLAGS_mlidc_sis_openzl_pricing_amortise_header,
-        parseEncodedHeaderModel(FLAGS_mlidc_sis_openzl_best_of_encoded_header));
+        parseEncodedHeaderModel(FLAGS_mlidc_sis_openzl_best_of_encoded_header),
+        extrapolationFromFlags(tuning.sampler.blockSize));
     installPlanPrinter(tuning.selector);
   }
   // Which arm is being built is known here, so the encode cache reads it from

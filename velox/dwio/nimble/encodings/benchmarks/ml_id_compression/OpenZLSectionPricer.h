@@ -31,12 +31,17 @@
 #include <string_view>
 #include <vector>
 
+#include <gflags/gflags.h>
+
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/OpenZLBenchTarget.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/SubstreamCompression.h"
 #include "velox/dwio/nimble/encodings/subintsplit/SplitSelector.h"
+
+DECLARE_string(mlidc_sis_openzl_extrapolate);
+DECLARE_int64(mlidc_sis_openzl_extrapolate_n1);
 
 /// OpenZL-aware split selection (evaluation only).
 ///
@@ -167,11 +172,147 @@ inline std::optional<OpenZLPricerGraph> parseOpenZLPricerGraph(
   return OpenZLPricerGraph::kSelectNumeric;
 }
 
-/// Installs the OpenZL pricer on `cfg`. See the file comment.
+/// --mlidc_sis_openzl_extrapolate: how a section's OpenZL size is carried
+/// from the sample to the stream. kOff scales the sample's bytes by
+/// rows / sample (with the header handling of each pricer), the default.
+/// kLinear and kPower size the section at two nested samples, the planner
+/// sample (n2 rows) and every k-th of its blocks (n1 rows, k = n2 / n1,
+/// which is the sampler's own n1-row sample up to rounding), and fit
+///   kLinear  size(n) = a + b * n through both points, and
+///   kPower   size(n) = c * n^alpha, alpha clamped to (0, 1],
+/// then predict the size at the stream's row count N.
+enum class SampleExtrapolation { kOff, kLinear, kPower };
+
+struct ExtrapolationConfig {
+  SampleExtrapolation mode{SampleExtrapolation::kOff};
+  /// Rows of the smaller sample (--mlidc_sis_openzl_extrapolate_n1).
+  size_t smallRows{2048};
+  /// The sampler's block size, so the smaller sample takes whole blocks.
+  size_t blockSize{128};
+
+  bool active() const {
+    return mode != SampleExtrapolation::kOff;
+  }
+};
+
+inline SampleExtrapolation parseSampleExtrapolation(const std::string& name) {
+  if (name.empty() || name == "off") {
+    return SampleExtrapolation::kOff;
+  }
+  if (name == "linear") {
+    return SampleExtrapolation::kLinear;
+  }
+  NIMBLE_CHECK(
+      name == "power",
+      "--mlidc_sis_openzl_extrapolate must be off, linear or power: {}",
+      name);
+  return SampleExtrapolation::kPower;
+}
+
+/// Every k-th block of `values`, k = round(values.size() / smallRows). Empty
+/// when k < 2, i.e. when the planner sample is not at least twice n1.
+inline std::vector<uint64_t> nestedSubsample(
+    std::span<const uint64_t> values,
+    const ExtrapolationConfig& cfg) {
+  std::vector<uint64_t> out;
+  const size_t k = cfg.smallRows == 0
+      ? 0
+      : (values.size() + cfg.smallRows / 2) / cfg.smallRows;
+  const size_t block = std::max<size_t>(cfg.blockSize, 1);
+  if (k < 2) {
+    return out;
+  }
+  for (size_t start = 0, index = 0; start < values.size();
+       start += block, ++index) {
+    if (index % k == 0) {
+      const size_t end = std::min(start + block, values.size());
+      out.insert(out.end(), values.begin() + start, values.begin() + end);
+    }
+  }
+  return out;
+}
+
+/// Predicted bytes at `streamRows` from `bytes1` at `rows1` and `bytes2` at
+/// `rows2` (rows1 < rows2). Never below bytes2: a stream holding the sample
+/// is not smaller than it.
+inline double extrapolatedBytes(
+    SampleExtrapolation mode,
+    double rows1,
+    double bytes1,
+    double rows2,
+    double bytes2,
+    double streamRows) {
+  double predicted = bytes2 * streamRows / rows2;
+  if (mode == SampleExtrapolation::kLinear) {
+    const double slope = std::max((bytes2 - bytes1) / (rows2 - rows1), 0.0);
+    predicted = bytes2 + slope * (streamRows - rows2);
+  } else if (mode == SampleExtrapolation::kPower) {
+    double alpha = (bytes1 > 0.0 && bytes2 > 0.0)
+        ? std::log(bytes2 / bytes1) / std::log(rows2 / rows1)
+        : 1.0;
+    alpha = std::clamp(alpha, 1e-3, 1.0);
+    predicted = bytes2 * std::pow(streamRows / rows2, alpha);
+  }
+  return std::max(predicted, bytes2);
+}
+
+/// The price in sample bits for `bytesAt(sample)` extrapolated to the stream:
+/// the grid scales a price by streamRows / sampleRows, so the prediction is
+/// scaled down by the same factor. Falls back to plain scaling (bytes2) when
+/// no nested subsample exists.
+template <typename BytesAt>
+double extrapolatedSampleBits(
+    const ExtrapolationConfig& cfg,
+    std::span<const uint64_t> values,
+    size_t fullCount,
+    double bytes2,
+    BytesAt&& bytesAt) {
+  const double rows2 = static_cast<double>(values.size());
+  const double streamRows =
+      static_cast<double>(std::max<size_t>(fullCount, values.size()));
+  const auto small = nestedSubsample(values, cfg);
+  if (small.empty()) {
+    return 8.0 * bytes2;
+  }
+  const double bytes1 = bytesAt(
+      std::span<const uint64_t>(small.data(), small.size()));
+  const double predicted = extrapolatedBytes(
+      cfg.mode,
+      static_cast<double>(small.size()),
+      bytes1,
+      rows2,
+      bytes2,
+      streamRows);
+  return 8.0 * predicted * rows2 / streamRows;
+}
+
+/// The extrapolation the flags ask for, on a sampler of `blockSize`.
+inline ExtrapolationConfig extrapolationFromFlags(size_t blockSize) {
+  return {
+      .mode = parseSampleExtrapolation(FLAGS_mlidc_sis_openzl_extrapolate),
+      .smallRows = static_cast<size_t>(
+          std::max<int64_t>(FLAGS_mlidc_sis_openzl_extrapolate_n1, 0)),
+      .blockSize = blockSize};
+}
+
+/// Cache-key and log suffix for an active extrapolation.
+inline std::string extrapolationSuffix(const ExtrapolationConfig& cfg) {
+  if (!cfg.active()) {
+    return {};
+  }
+  return std::string(
+             cfg.mode == SampleExtrapolation::kLinear ? "_xlinear" : "_xpower") +
+      "_n1_" + std::to_string(cfg.smallRows);
+}
+
+/// Installs the OpenZL pricer on `cfg`. See the file comment. With
+/// `extrapolation` active the header amortisation is not applied: the fit's
+/// fixed part takes its place.
 inline void installOpenZLSectionPricer(
     subintsplit::SelectorConfig& cfg,
     OpenZLPricerGraph graph,
-    bool amortiseHeader) {
+    bool amortiseHeader,
+    const ExtrapolationConfig& extrapolation = {}) {
   // A one-value frame per storage width: the header part of any frame.
   std::array<double, 4> headerBytes{};
   if (amortiseHeader) {
@@ -182,13 +323,33 @@ inline void installOpenZLSectionPricer(
           sectionCompressedBytes(graph, zero, widths[i]));
     }
   }
-  cfg.sectionSizePricer = [graph, headerBytes](
+  cfg.sectionSizePricer = [graph, headerBytes, extrapolation](
                               std::span<const uint64_t> values,
                               int bitWidth,
                               size_t fullCount) -> double {
     const auto start = std::chrono::steady_clock::now();
     const double bytes =
         static_cast<double>(sectionCompressedBytes(graph, values, bitWidth));
+    if (extrapolation.active()) {
+      const double bits = extrapolatedSampleBits(
+          extrapolation,
+          values,
+          fullCount,
+          bytes,
+          [graph, bitWidth](std::span<const uint64_t> small) {
+            return static_cast<double>(
+                sectionCompressedBytes(graph, small, bitWidth));
+          });
+      auto& stats = sectionPricerStats();
+      stats.calls.fetch_add(1, std::memory_order_relaxed);
+      stats.nanos.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count()),
+          std::memory_order_relaxed);
+      return bits;
+    }
     const int storage = pricerStorageBytes(bitWidth);
     const double header =
         headerBytes[storage == 1 ? 0 : storage == 2 ? 1 : storage == 4 ? 2 : 3];
@@ -213,7 +374,7 @@ inline void installOpenZLSectionPricer(
                                   graph == OpenZLPricerGraph::kNimble
                                       ? "openzl_nimble"
                                       : "openzl_select_numeric") +
-      (amortiseHeader ? "" : "_noamort");
+      (amortiseHeader ? "" : "_noamort") + extrapolationSuffix(extrapolation);
 }
 
 /// What a section's sampled values encode to under section selection, with
@@ -311,16 +472,17 @@ inline void installOpenZLBestOfPricer(
     const Encoding::Options& options,
     const subintsplit::TuningConfig& tuning,
     bool amortiseHeader,
-    EncodedHeaderModel headerModel) {
+    EncodedHeaderModel headerModel,
+    const ExtrapolationConfig& extrapolation = {}) {
   subintsplit::SelectorConfig rawConfig;
   installOpenZLSectionPricer(
-      rawConfig, OpenZLPricerGraph::kNimble, amortiseHeader);
+      rawConfig, OpenZLPricerGraph::kNimble, amortiseHeader, extrapolation);
   auto raw = std::move(rawConfig.sectionSizePricer);
   const Encoding::Options sectionOptions =
       subintsplit::sectionEncodingOptions(options, tuning);
   cfg.sectionSizePricer = {};
   cfg.sectionChoicePricer =
-      [raw = std::move(raw), sectionOptions, headerModel](
+      [raw = std::move(raw), sectionOptions, headerModel, extrapolation](
           std::span<const uint64_t> values,
           int bitWidth,
           size_t fullCount) -> subintsplit::SectionChoice {
@@ -329,6 +491,34 @@ inline void installOpenZLBestOfPricer(
     const auto start = std::chrono::steady_clock::now();
     const auto whole = encodedSectionBytesAt(values, bitWidth, sectionOptions);
     const double wholeBytes = static_cast<double>(whole.bytes);
+    if (extrapolation.active()) {
+      // Both options extrapolated alike; the header model does not apply.
+      const double encodedBits = extrapolatedSampleBits(
+          extrapolation,
+          values,
+          fullCount,
+          wholeBytes,
+          [&sectionOptions, bitWidth](std::span<const uint64_t> small) {
+            return static_cast<double>(
+                encodedSectionBytesAt(small, bitWidth, sectionOptions).bytes);
+          });
+      sectionPricerStats().nanos.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count()),
+          std::memory_order_relaxed);
+      if (rawBits <= encodedBits) {
+        return {
+            .sizeBits = rawBits,
+            .encoding = EncodingType::Trivial,
+            .storeRaw = true};
+      }
+      return {
+          .sizeBits = encodedBits,
+          .encoding = whole.encoding,
+          .storeRaw = false};
+    }
     double fixedBytes = 0.0;
     if (headerModel == EncodedHeaderModel::kAffine && values.size() >= 2) {
       const double halfBytes = static_cast<double>(
@@ -364,7 +554,10 @@ inline void installOpenZLBestOfPricer(
   };
   cfg.sectionSizePricerName = std::string("openzl_best_of") +
       (amortiseHeader ? "" : "_noamort") +
-      (headerModel == EncodedHeaderModel::kAffine ? "_encaffine" : "");
+      (headerModel == EncodedHeaderModel::kAffine && !extrapolation.active()
+           ? "_encaffine"
+           : "") +
+      extrapolationSuffix(extrapolation);
 }
 
 /// Prints each plan the encoder is about to write, one line per plan:

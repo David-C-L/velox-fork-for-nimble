@@ -61,8 +61,14 @@ void timePlanner(const Vector<Elem>& data, const std::string& name) {
         static_cast<size_t>(FLAGS_mlidc_sis_planner_samples);
   }
   subintsplit::TuningConfig priced = base;
+  // Both priced planners take --mlidc_sis_openzl_extrapolate, as the encode
+  // does.
+  const auto extrapolation = extrapolationFromFlags(base.sampler.blockSize);
   installOpenZLSectionPricer(
-      priced.selector, OpenZLPricerGraph::kNimble, /*amortiseHeader=*/true);
+      priced.selector,
+      OpenZLPricerGraph::kNimble,
+      /*amortiseHeader=*/true,
+      extrapolation);
   // The best-of pricer (--mlidc_sis_openzl_pricing=best_of) as the encode
   // installs it: driver-default options and the encoded-header model of
   // --mlidc_sis_openzl_best_of_encoded_header.
@@ -72,7 +78,8 @@ void timePlanner(const Vector<Elem>& data, const std::string& name) {
       nimble::Encoding::Options{},
       bestOf,
       /*amortiseHeader=*/true,
-      parseEncodedHeaderModel(FLAGS_mlidc_sis_openzl_best_of_encoded_header));
+      parseEncodedHeaderModel(FLAGS_mlidc_sis_openzl_best_of_encoded_header),
+      extrapolation);
   for (const auto* tuning : {&base, &priced, &bestOf}) {
     std::vector<double> ms;
     std::string plan;
