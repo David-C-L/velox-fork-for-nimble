@@ -64,7 +64,8 @@ void timePlanner(const Vector<Elem>& data, const std::string& name) {
   installOpenZLSectionPricer(
       priced.selector, OpenZLPricerGraph::kNimble, /*amortiseHeader=*/true);
   // The best-of pricer (--mlidc_sis_openzl_pricing=best_of) as the encode
-  // installs it: driver-default options, the affine encoded header.
+  // installs it: driver-default options and the encoded-header model of
+  // --mlidc_sis_openzl_best_of_encoded_header.
   subintsplit::TuningConfig bestOf = base;
   installOpenZLBestOfPricer(
       bestOf.selector,

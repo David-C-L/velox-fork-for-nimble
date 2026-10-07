@@ -139,11 +139,11 @@ DEFINE_bool(
     "the section's bytes.");
 DEFINE_string(
     mlidc_sis_openzl_best_of_encoded_header,
-    "affine",
+    "scale",
     "With --mlidc_sis_openzl_pricing=best_of, how the encoded option's fixed "
-    "bytes are charged: affine (the default) fits a + b * rows through the "
-    "encodings of the whole sample and its first half and charges a once per "
-    "stream; scale scales the sample's whole encoding to the stream.");
+    "bytes are charged: scale (the default) scales the sample's whole "
+    "encoding to the stream; affine fits a + b * rows through the encodings "
+    "of the whole sample and its first half and charges a once per stream.");
 DEFINE_bool(
     mlidc_sis_row_frame,
     true,

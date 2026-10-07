@@ -274,23 +274,26 @@ inline EncodedSectionBytes encodedSectionBytesAt(
 /// per stream, a dictionary that has stopped growing) are told apart from
 /// the bytes that grow with the rows.
 enum class EncodedHeaderModel {
+  /// No fixed part: the sample's whole encoding (all its streams, compressed)
+  /// is scaled to the stream, as every closed-form price is. The default.
+  kScale,
   /// Encoded at the whole sample and at its first half: a + b * rows through
   /// both points, a (clamped to [0, min of the two]) charged once per stream
-  /// and the rest scaled. The default.
+  /// and the rest scaled. A variant: an encoding whose sample bytes grow
+  /// sublinearly (a dictionary, runs, deltas that repeat within the sample's
+  /// blocks) gets a large a and is badly underpriced at full length.
   kAffine,
-  /// No fixed part: the sample's whole encoding is scaled to the stream.
-  kScale,
 };
 
 inline EncodedHeaderModel parseEncodedHeaderModel(const std::string& name) {
-  if (name == "scale") {
-    return EncodedHeaderModel::kScale;
+  if (name == "affine") {
+    return EncodedHeaderModel::kAffine;
   }
   NIMBLE_CHECK(
-      name == "affine",
-      "--mlidc_sis_openzl_best_of_encoded_header must be affine or scale: {}",
+      name == "scale",
+      "--mlidc_sis_openzl_best_of_encoded_header must be scale or affine: {}",
       name);
-  return EncodedHeaderModel::kAffine;
+  return EncodedHeaderModel::kScale;
 }
 
 /// Installs the best-of pricer on `cfg` (--mlidc_sis_openzl_pricing=best_of):
@@ -361,7 +364,7 @@ inline void installOpenZLBestOfPricer(
   };
   cfg.sectionSizePricerName = std::string("openzl_best_of") +
       (amortiseHeader ? "" : "_noamort") +
-      (headerModel == EncodedHeaderModel::kScale ? "_encscale" : "");
+      (headerModel == EncodedHeaderModel::kAffine ? "_encaffine" : "");
 }
 
 /// Prints each plan the encoder is about to write, one line per plan:
