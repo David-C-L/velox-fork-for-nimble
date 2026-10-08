@@ -1401,6 +1401,32 @@ std::string_view SubIntSplitEncoding<T>::encode(
     Buffer& buffer,
     const Encoding::Options& options,
     const subintsplit::TuningConfig& tuning) {
+  // Evaluation only (subIntSplit::Options::wholeValueRawGraphs): with a row
+  // frame to fit, the floor of a framed stream only sees the residuals, so
+  // the stream is also encoded without the frame, where the floor offers the
+  // whole values raw, and the smaller is kept. A replayed plan is left alone.
+  if (options.subIntSplit.wholeValueRawGraphs != 0 && tuning.rowFrame &&
+      !options.subIntSplitDeltaPreTransform && values.size() >= 2) {
+    const auto modeConfig =
+        selection.getConfig(std::string(subintsplit::kSplitModeConfigKey));
+    const bool preserve = modeConfig.has_value() &&
+        *modeConfig == subintsplit::kSplitModePreserve;
+    const auto lineFrame = subintsplit::fitRowFrame<physicalType>(values);
+    const bool framable = lineFrame.active() ||
+        subintsplit::fitStepFrame<physicalType>(values).active();
+    if (!preserve && framable) {
+      Buffer scratch{buffer.getMemoryPool()};
+      const auto framed =
+          encodeValues(selection, values, scratch, options, tuning);
+      const auto unframed =
+          encodeResiduals(selection, values, scratch, options, tuning);
+      const std::string_view smaller =
+          framed.size() <= unframed.size() ? framed : unframed;
+      char* reserved = buffer.reserve(smaller.size());
+      std::memcpy(reserved, smaller.data(), smaller.size());
+      return {reserved, smaller.size()};
+    }
+  }
   if (!options.subIntSplitDeltaPreTransform || values.size() < 2) {
     return encodeValues(selection, values, buffer, options, tuning);
   }
