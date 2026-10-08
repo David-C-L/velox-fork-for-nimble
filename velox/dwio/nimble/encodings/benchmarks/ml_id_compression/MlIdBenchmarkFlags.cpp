@@ -138,6 +138,14 @@ DEFINE_bool(
     "once per stream rather than scaling it from the sample with the rest of "
     "the section's bytes.");
 DEFINE_string(
+    mlidc_substream_openzl_graph,
+    "nimble",
+    "With --mlidc_substream_compression=OpenZL, the OpenZL graph every "
+    "stream (and every OpenZL section price) uses: nimble (the default), "
+    "Nimble's OpenZLCompressor graph; select_numeric, OpenZL's standard "
+    "select_numeric graph behind a serial-to-numeric conversion, the graph of "
+    "openzl/auto. Integer streams only; others keep Nimble's graph.");
+DEFINE_string(
     mlidc_sis_openzl_extrapolate,
     "off",
     "With --mlidc_sis_openzl_pricing (nimble, select_numeric or best_of), "

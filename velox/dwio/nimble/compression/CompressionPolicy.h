@@ -97,6 +97,12 @@ struct OpenZLCompressionParameters {
   int compressionLevel = 6;
   int decompressionLevel = 3;
   int formatVersion = 25; // current prod max, as of 2026-06-10
+  /// Evaluation only: compress integer streams with OpenZL's standard
+  /// select_numeric graph (after a serial-to-numeric conversion) instead of
+  /// Nimble's own numeric graph. The frame stays serial in and out, so it
+  /// decodes through the ordinary OpenZL path. False, the default, leaves
+  /// every frame unchanged.
+  bool selectNumericGraph = false;
 };
 
 struct CompressionParameters {
@@ -135,6 +141,8 @@ struct CompressionOptions {
   int32_t openzlCompressionLevel = 6;
   int32_t openzlDecompressionLevel = 3;
   int32_t openzlFormatVersion = 25;
+  /// See OpenZLCompressionParameters::selectNumericGraph.
+  bool openzlSelectNumericGraph = false;
   /// Per-encoding overrides for compressionAcceptRatio.
   /// BlockBitPacking default 0.7: data is already well-packed via per-block
   /// baselines, so compression must save at least 30% to justify CPU cost.
