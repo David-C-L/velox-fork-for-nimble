@@ -145,6 +145,22 @@ DEFINE_string(
     "Nimble's OpenZLCompressor graph; select_numeric, OpenZL's standard "
     "select_numeric graph behind a serial-to-numeric conversion, the graph of "
     "openzl/auto. Integer streams only; others keep Nimble's graph.");
+DEFINE_int32(
+    mlidc_openzl_level,
+    0,
+    "OpenZL compression level (CParam::CompressionLevel) for the openzl/auto "
+    "and openzl/block-K arms, and for the select_numeric section pricer that "
+    "shares their compressor. 0 (the default) leaves the parameter unset, so "
+    "OpenZL uses ZL_COMPRESSIONLEVEL_DEFAULT and every frame is unchanged.");
+DEFINE_int32(
+    mlidc_substream_openzl_level,
+    0,
+    "With --mlidc_substream_compression=OpenZL, the OpenZL compression level "
+    "of every stream the bench writes and of every OpenZL section price (the "
+    "nimble pricer and best_of's encoded side), so a price and the stored "
+    "frame use the same level. 0 (the default) keeps Nimble's configured "
+    "level (OpenZLCompressionParameters::compressionLevel) and every frame "
+    "unchanged.");
 DEFINE_string(
     mlidc_sis_openzl_extrapolate,
     "off",
