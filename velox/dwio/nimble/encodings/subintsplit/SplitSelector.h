@@ -60,6 +60,8 @@ struct SectionChoice {
   double sizeBits{std::numeric_limits<double>::infinity()};
   EncodingType encoding{EncodingType::Trivial};
   bool storeRaw{false};
+  /// With storeRaw, the OpenZL graph priced (SectionPlan::rawGraph).
+  int8_t rawGraph{-1};
 };
 
 struct SelectorConfig {
@@ -710,6 +712,7 @@ inline SelectorResult selectSplitsOverGrid(
     plan.encoding = chosen[idx];
     const SectionCost& cell = bestCost[start * sz + (idx - 1)];
     plan.storeRaw = cell.storeRaw;
+    plan.rawGraph = cell.rawGraph;
     plan.cost = cell.weightedBits;
     plan.sizeCostBits = cell.sizeBits;
     plan.decodeNanosPerRow = cell.decodeNanosPerRow;
@@ -798,6 +801,7 @@ inline auto restrictedSectionCostFn(
       cell.decodeNanosPerRow = 0.0;
       cell.encoding = choice.encoding;
       cell.storeRaw = choice.storeRaw;
+      cell.rawGraph = choice.rawGraph;
       return cell;
     }
     if (pricer) {
@@ -942,6 +946,7 @@ inline std::vector<std::vector<SectionPlan>> kBestSplits(
       segment.bitEnd = position - 1;
       segment.encoding = cell.encoding;
       segment.storeRaw = cell.storeRaw;
+      segment.rawGraph = cell.rawGraph;
       segment.cost = cell.weightedBits;
       segment.sizeCostBits = cell.sizeBits;
       segment.decodeNanosPerRow = cell.decodeNanosPerRow;

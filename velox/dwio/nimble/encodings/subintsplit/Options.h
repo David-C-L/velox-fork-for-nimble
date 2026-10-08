@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "velox/dwio/nimble/encodings/selection/EncodingIdentifier.h"
 #include "velox/dwio/nimble/encodings/subintsplit/DecodeCost.h"
@@ -158,6 +159,20 @@ struct Options {
   /// the one section whose SectionPlan::storeRaw is set; applies only where
   /// sectionSelection is set. False, the default, leaves selection unchanged.
   bool storeSectionRaw{false};
+
+  /// Evaluation only: with storeSectionRaw, the OpenZL graph the raw
+  /// section's stream is compressed with: true for OpenZL's select_numeric
+  /// graph, false for Nimble's (CompressionOptions::openzlSelectNumericGraph).
+  /// Empty, the default, keeps the graph of the section policy's compression
+  /// options.
+  std::optional<bool> storeSectionRawSelectNumeric{};
+
+  /// Evaluation only: whole-value raw candidates the SubIntSplit whole-value
+  /// floor offers on top of its own, as a bit mask: 1 is the whole value
+  /// stored Trivial with Nimble's OpenZL graph, 2 with OpenZL's select_numeric
+  /// graph, each through the section policy's compression. 0, the default,
+  /// offers none and leaves the floor unchanged.
+  uint8_t wholeValueRawGraphs{0};
 
   /// How much a section's decode cost counts against its encoded size, in
   /// bytes of encoded size per nanosecond per row of decode. Zero is

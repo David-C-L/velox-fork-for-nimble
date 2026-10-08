@@ -113,6 +113,10 @@ struct SectionPlan {
   /// SelectorConfig::sectionChoicePricer priced the raw option below the
   /// encoded one; false in every other plan, which leaves encoding unchanged.
   bool storeRaw{false};
+  /// Evaluation only. With storeRaw, the OpenZL graph the raw section is
+  /// compressed with: 0 Nimble's, 1 OpenZL's select_numeric; -1, the
+  /// default, the graph every stream gets.
+  int8_t rawGraph{-1};
 
   /// Total bits to store this section, weighted by decode cost if requested.
   double cost{0.0};

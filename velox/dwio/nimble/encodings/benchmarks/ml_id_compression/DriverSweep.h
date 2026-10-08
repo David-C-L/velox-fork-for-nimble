@@ -379,6 +379,20 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
   options.subIntSplit.estimateBitFlipScreen =
       FLAGS_mlidc_sis_estimate_bitflip_screen;
   applyUpstreamFeatures(FLAGS_mlidc_sis_upstream_features, options, tuning);
+  // --mlidc_sis_whole_value_raw_fallback: whole raw candidates for the floor.
+  {
+    const std::string& fallback = FLAGS_mlidc_sis_whole_value_raw_fallback;
+    NIMBLE_CHECK(
+        fallback == "off" || fallback == "nimble" ||
+            fallback == "select_numeric" || fallback == "both",
+        "--mlidc_sis_whole_value_raw_fallback must be off, nimble, "
+        "select_numeric or both: {}",
+        fallback);
+    options.subIntSplit.wholeValueRawGraphs = fallback == "nimble" ? 1
+        : fallback == "select_numeric"                             ? 2
+        : fallback == "both"                                       ? 3
+                                                                   : 0;
+  }
   // --mlidc_sis_openzl_pricing=best_of prices a section's encoded option with
   // the options the encoder hands that section, so it is installed only now
   // that options and tuning are final. Leaves sectionSizePricer empty.
@@ -389,7 +403,8 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
         tuning,
         FLAGS_mlidc_sis_openzl_pricing_amortise_header,
         parseEncodedHeaderModel(FLAGS_mlidc_sis_openzl_best_of_encoded_header),
-        extrapolationFromFlags(tuning.sampler.blockSize));
+        extrapolationFromFlags(tuning.sampler.blockSize),
+        parseBestOfRawBothGraphs(FLAGS_mlidc_sis_openzl_best_of_raw_graphs));
     installPlanPrinter(tuning.selector);
   }
   // Which arm is being built is known here, so the encode cache reads it from

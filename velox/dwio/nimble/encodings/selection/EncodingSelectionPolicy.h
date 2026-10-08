@@ -699,12 +699,21 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
     }
     // Encoding selection optimizes the in-memory layout. Compression is still
     // attempted for leaf data streams to reduce persistent storage size.
+    // A raw section may carry its own OpenZL graph
+    // (subIntSplit::Options::storeSectionRawSelectNumeric, evaluation only).
+    CompressionOptions streamCompression = compressionOptions_.value();
+    if (options.subIntSplit.sectionSelection &&
+        options.subIntSplit.storeSectionRaw &&
+        options.subIntSplit.storeSectionRawSelectNumeric.has_value()) {
+      streamCompression.openzlSelectNumericGraph =
+          *options.subIntSplit.storeSectionRawSelectNumeric;
+    }
     return {
         .encodingType = selectedEncoding,
         .encodingConfig = {},
         .estimatedSize = selectedEstimatedSize,
         .compressionPolicyFactory = [compressionOptions =
-                                         compressionOptions_.value(),
+                                         std::move(streamCompression),
                                      selectedEncoding]() {
           return std::make_unique<ConfiguredCompressionPolicy>(
               compressionOptions, selectedEncoding);

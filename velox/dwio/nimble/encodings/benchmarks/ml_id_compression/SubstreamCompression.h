@@ -352,15 +352,20 @@ inline std::optional<int> substreamOpenzlLevel() {
 // test::Encoder's policy this never substitutes a different compressor.
 class BenchCompressPolicy : public nimble::CompressionPolicy {
  public:
-  explicit BenchCompressPolicy(CompressionType compressionType)
-      : compressionType_{compressionType} {}
+  // `selectNumeric`, when set, overrides --mlidc_substream_openzl_graph for
+  // this policy's OpenZL streams (the per-graph section pricers).
+  explicit BenchCompressPolicy(
+      CompressionType compressionType,
+      std::optional<bool> selectNumeric = std::nullopt)
+      : compressionType_{compressionType}, selectNumeric_{selectNumeric} {}
 
   nimble::CompressionConfig config() const override {
     nimble::CompressionConfig config{.compressionType = compressionType_};
     // Defaults mirror CompressionOptions so a stream compressed here matches
     // one compressed through the production selection path.
     config.parameters.zstd.compressionLevel = 3;
-    config.parameters.openzl.selectNumericGraph = openzlSelectNumericGraph();
+    config.parameters.openzl.selectNumericGraph =
+        selectNumeric_.value_or(openzlSelectNumericGraph());
     if (const auto level = substreamOpenzlLevel()) {
       config.parameters.openzl.compressionLevel = *level;
     }
@@ -376,6 +381,7 @@ class BenchCompressPolicy : public nimble::CompressionPolicy {
 
  private:
   CompressionType compressionType_;
+  std::optional<bool> selectNumeric_;
 };
 
 // Returns the CompressionOptions handed to nested selection, so sub-streams

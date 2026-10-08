@@ -178,6 +178,21 @@ DEFINE_int64(
     "The smaller sample of --mlidc_sis_openzl_extrapolate, in rows. Needs a "
     "planner sample at least twice as large; otherwise the price is scaled.");
 DEFINE_string(
+    mlidc_sis_openzl_best_of_raw_graphs,
+    "nimble",
+    "With --mlidc_sis_openzl_pricing=best_of, the OpenZL graphs a section's "
+    "raw option is priced under: nimble (the default) prices it with the "
+    "graph every stream gets; both prices it under Nimble's graph and under "
+    "select_numeric and stores a raw section with the cheaper.");
+DEFINE_string(
+    mlidc_sis_whole_value_raw_fallback,
+    "off",
+    "Extra whole-value candidates for SubIntSplit's whole-value floor: the "
+    "whole value stored Trivial with its stream compressed under nimble, "
+    "select_numeric or both OpenZL graphs (through the section policy's "
+    "compression, so meaningful with --mlidc_substream_compression=OpenZL). "
+    "off, the default, leaves the floor unchanged.");
+DEFINE_string(
     mlidc_sis_openzl_best_of_encoded_header,
     "scale",
     "With --mlidc_sis_openzl_pricing=best_of, how the encoded option's fixed "
