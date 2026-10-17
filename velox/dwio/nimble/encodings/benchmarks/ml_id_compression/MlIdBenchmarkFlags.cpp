@@ -114,6 +114,24 @@ DEFINE_bool(
     "admission selects SubIntSplit outright instead of only letting it "
     "compete on size. Reproduces the pre-candidacy behaviour for the "
     "ablation. Inert at --mlidc_sis_admission=0.");
+DEFINE_string(
+    mlidc_sis_openzl_pricing,
+    "off",
+    "subintsplit::SelectorConfig::sectionSizePricer: prices every candidate "
+    "section of the split DP by the bytes OpenZL compresses its narrowed "
+    "sampled values to, instead of by the closed-form cost models (see "
+    "OpenZLSectionPricer.h). off (the default) leaves every plan unchanged; "
+    "nimble prices with Nimble's OpenZLCompressor, the compressor "
+    "--mlidc_substream_compression=OpenZL gives a Trivial section's stream; "
+    "select_numeric prices with OpenZL's select_numeric graph, the openzl/auto "
+    "arm's. Applies to every SIS arm; pair it with SIS/trivial and "
+    "--mlidc_substream_compression=OpenZL for the OpenZL-aware split.");
+DEFINE_bool(
+    mlidc_sis_openzl_pricing_amortise_header,
+    true,
+    "With --mlidc_sis_openzl_pricing, charges an OpenZL frame's fixed header "
+    "once per stream rather than scaling it from the sample with the rest of "
+    "the section's bytes.");
 DEFINE_bool(
     mlidc_sis_row_frame,
     true,

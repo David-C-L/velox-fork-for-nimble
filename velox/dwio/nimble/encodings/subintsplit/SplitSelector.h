@@ -21,9 +21,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -108,6 +110,20 @@ struct SelectorConfig {
   /// Most sections a plan may have that a read has to visit, which is every
   /// section not encoded Constant. 0, the default, is unlimited.
   int maxSections{0};
+  /// Evaluation only. When set, every candidate section is priced by this
+  /// instead of by the closed-form cost models: it is handed the section's
+  /// right-aligned sample values, the section's bit width and the full
+  /// stream's row count, and returns the section's size in bits for the
+  /// sample, which the grid then scales to the full stream as it scales a
+  /// cost model's price. The section is assumed stored as its raw narrowed
+  /// values, so the cell names Trivial and carries no decode cost. The split
+  /// penalty, the grid layout (trimmed constant edges, boundary pruning) and
+  /// the DP are unchanged. Empty, the default, leaves every plan unchanged.
+  std::function<double(std::span<const uint64_t>, int, size_t)>
+      sectionSizePricer{};
+  /// Names sectionSizePricer for encode-cache keys and logs. Read only when
+  /// sectionSizePricer is set.
+  std::string sectionSizePricerName{};
 };
 
 /// Extra bits the DP charges each section after the first.
@@ -525,7 +541,11 @@ inline std::vector<SectionCost> buildSectionCostGrid(
   // arrival order and this path sorts. Falls back to the uncapped counting
   // path rather than asserting, since a caller sampling more than the cap is
   // not doing anything wrong.
-  const bool rangeCounts = numSamples <= MetricCollector::kUniqueCountCap;
+  // A section size pricer reads only the section's values, so the metrics
+  // the cost models need are not collected for it.
+  const bool priced = static_cast<bool>(cfg.sectionSizePricer);
+  const bool rangeCounts =
+      !priced && numSamples <= MetricCollector::kUniqueCountCap;
   std::optional<BitRangeCounter> counter;
   if (rangeCounts) {
     counter.emplace(samples);
@@ -565,7 +585,9 @@ inline std::vector<SectionCost> buildSectionCostGrid(
           bitWidth <= cfg.frequencyMetricsMaxWidth;
       const MetricFlags flags = wantFrequency ? allFlags : withoutFrequency;
       SectionMetrics metrics;
-      if (rangeCounts) {
+      if (priced) {
+        // Left empty; see SelectorConfig::sectionSizePricer.
+      } else if (rangeCounts) {
         metrics = collector.compute(
             segValues,
             flags,
@@ -833,12 +855,25 @@ inline auto restrictedSectionCostFn(
           excluded = cfg.excludedEncodings,
           costModelV2 = cfg.costModelV2,
           sampleBlockSize = cfg.sampleBlockSize,
-          deltaCostModelV2 = cfg.deltaCostModelV2](
+          deltaCostModelV2 = cfg.deltaCostModelV2,
+          pricer = cfg.sectionSizePricer](
              const SectionMetrics& m,
              size_t numValues,
              size_t streamCount,
              int bitWidth,
              const std::vector<uint64_t>& segValues) noexcept {
+    if (pricer) {
+      // See SelectorConfig::sectionSizePricer.
+      SectionCost cell;
+      cell.sizeBits = pricer(
+          std::span<const uint64_t>(segValues.data(), segValues.size()),
+          bitWidth,
+          streamCount);
+      cell.weightedBits = cell.sizeBits;
+      cell.decodeNanosPerRow = 0.0;
+      cell.encoding = EncodingType::Trivial;
+      return cell;
+    }
     if (candidateSink == nullptr) {
       return bestSectionCost(
           m,

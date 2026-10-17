@@ -80,6 +80,8 @@ DECLARE_string(mlidc_dataset_name);
 DECLARE_string(mlidc_input_order);
 DECLARE_string(mlidc_substream_compression);
 DECLARE_bool(mlidc_sis_row_frame);
+DECLARE_string(mlidc_sis_openzl_pricing);
+DECLARE_bool(mlidc_sis_openzl_pricing_amortise_header);
 DECLARE_string(mlidc_sis_upstream_features);
 DECLARE_bool(mlidc_sis_estimate_compression_guard);
 DECLARE_bool(mlidc_sis_estimate_bitflip_screen);
@@ -2130,6 +2132,32 @@ std::vector<EncoderEntry<T>> buildDefaultEncoders() {
       auto impl =
           std::make_unique<NimbleBenchTargetImpl<SubIntSplitEncoding<T>>>();
       impl->target.encode(data, opts, tuning, /*realNestedSelection=*/true);
+      return std::unique_ptr<NimbleBenchTargetBase<T>>(std::move(impl));
+    };
+    encoders.push_back(std::move(entry));
+  }
+
+  // SubIntSplit with every section stored as its raw narrowed values
+  // (Trivial), each section's stream handed to --mlidc_substream_compression.
+  // With --mlidc_sis_openzl_pricing and OpenZL substream compression this is
+  // the OpenZL-aware split: sections priced by the compressor that stores
+  // them. Without the pricing flag it is the same storage under the default
+  // split, the control that separates the plan from the storage.
+  {
+    EncoderEntry<T> entry;
+    entry.name = "SIS/trivial";
+    entry.family = "SubIntSplit";
+    entry.variant = "trivial_sections";
+    entry.inventory = "trivial";
+    entry.isSequential = false;
+    entry.fastSkip = false;
+    entry.randomAccess = false;
+    entry.factory = [](const Vector<T>& data,
+                       const Encoding::Options& opts,
+                       const subintsplit::TuningConfig& tuning) {
+      auto impl =
+          std::make_unique<NimbleBenchTargetImpl<SubIntSplitEncoding<T>>>();
+      impl->target.encode(data, opts, tuning, /*realNestedSelection=*/false);
       return std::unique_ptr<NimbleBenchTargetBase<T>>(std::move(impl));
     };
     encoders.push_back(std::move(entry));
