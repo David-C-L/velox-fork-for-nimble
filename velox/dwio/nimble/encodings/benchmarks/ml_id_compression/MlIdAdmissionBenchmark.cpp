@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -104,6 +105,84 @@ std::array<uint64_t, 64> countFlipsBitByBit(std::span<const T> values) {
     }
   }
   return counts;
+}
+
+// SubIntSplitEncoding<Elem>::estimateSize under a caller's tuning. The library
+// prices the estimate under kDefaultTuningConfig only, so a run under
+// --mlidc_sis_section_candidates would compare a default-priced estimate with
+// an encode under another candidate set. A line-for-line copy of that function
+// at this commit with the tuning as a parameter (the private sampler config and
+// header constants restated); checked against the library under the default
+// tuning on every column before it is used.
+template <typename Elem>
+std::optional<uint64_t> sisEstimateUnderTuning(
+    uint64_t rowCount,
+    std::span<const typename TypeTraits<Elem>::physicalType> values,
+    const Statistics<typename TypeTraits<Elem>::physicalType>& statistics,
+    const Encoding::Options& options,
+    const subintsplit::TuningConfig& tuning) {
+  using physicalType = typename TypeTraits<Elem>::physicalType;
+  constexpr int kBits = static_cast<int>(sizeof(physicalType) * 8);
+  constexpr uint64_t kOuterOverheadBytes{6u + 2u};
+  constexpr uint64_t kPerSectionOverheadBytes{6u + 8u};
+  const subintsplit::SamplerConfig samplerConfig{
+      .maxSamples = 512, .blockSize = 64};
+  const uint64_t fixedBitWidthEstimate =
+      FixedBitWidthEncoding<physicalType>::estimateSize(
+          rowCount, statistics, options);
+  if (values.empty()) {
+    return fixedBitWidthEstimate;
+  }
+  if (options.subIntSplit.substreamCompression &&
+      options.subIntSplit.estimateCompressionGuard) {
+    return std::nullopt;
+  }
+  std::vector<uint64_t> samples;
+  std::vector<size_t> sampleRows;
+  subintsplit::sampleIntoU64WithRows<physicalType>(
+      values, samples, &sampleRows, samplerConfig);
+  if (samples.empty()) {
+    return fixedBitWidthEstimate;
+  }
+  auto selectorConfig =
+      SubIntSplitEncoding<Elem>::plannerSelectorConfig(tuning, rowCount);
+  selectorConfig.decodeWeighting = subintsplit::DecodeCostWeighting{};
+  selectorConfig.sampleBlockSize = samplerConfig.blockSize;
+  const auto planBytes =
+      [&](const std::vector<uint64_t>& planSamples) -> std::optional<uint64_t> {
+    const auto plan = subintsplit::selectSplitsRestricted(
+        planSamples, kBits, rowCount, tuning.allowedEncodings, selectorConfig);
+    if (!std::isfinite(plan.totalSizeBits) || plan.sections.empty()) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(std::ceil(plan.totalSizeBits / 8.0)) +
+        kOuterOverheadBytes + plan.sections.size() * kPerSectionOverheadBytes;
+  };
+  uint64_t estimated = fixedBitWidthEstimate;
+  if (const auto valueBytes = planBytes(samples)) {
+    estimated = std::min(estimated, *valueBytes);
+  }
+  if (tuning.rowFrame) {
+    auto frame = subintsplit::fitRowFrame<physicalType>(values);
+    if (!frame.active()) {
+      frame = subintsplit::fitStepFrame<physicalType>(values);
+    }
+    if (frame.active()) {
+      constexpr uint64_t kWidthMask =
+          kBits >= 64 ? ~uint64_t{0} : (uint64_t{2} << (kBits - 1)) - 1;
+      std::vector<uint64_t> residualSamples(samples.size());
+      for (size_t i = 0; i < samples.size(); ++i) {
+        residualSamples[i] =
+            (samples[i] - (frame.slope * sampleRows[i] + frame.base)) &
+            kWidthMask;
+      }
+      if (const auto residualBytes = planBytes(residualSamples)) {
+        estimated = std::min(
+            estimated, *residualBytes + subintsplit::kRowFrameHeaderSize);
+      }
+    }
+  }
+  return estimated;
 }
 
 template <typename Elem>
@@ -212,10 +291,35 @@ int runBenchmark() {
       heuristicNanos.push_back(elapsedNanos(start));
       selected = selection.encodingType;
       policyEstimate = selection.estimatedSize;
-      start = Clock::now();
-      sisEstimate = SubIntSplitEncoding<Elem>::estimateSize(
-          values.size(), values, statistics, Encoding::Options{});
-      estimateNanos.push_back(elapsedNanos(start));
+      if (sectionCandidatesFlag() == subintsplit::SectionCandidates::kDefault) {
+        start = Clock::now();
+        sisEstimate = SubIntSplitEncoding<Elem>::estimateSize(
+            values.size(), values, statistics, Encoding::Options{});
+        estimateNanos.push_back(elapsedNanos(start));
+      } else {
+        if (repeat == 0) {
+          // The copy must agree with the library where both price the same
+          // tuning, or the estimate below measures a different function.
+          const auto library = SubIntSplitEncoding<Elem>::estimateSize(
+              values.size(), values, statistics, Encoding::Options{});
+          const auto copy = sisEstimateUnderTuning<Elem>(
+              values.size(),
+              values,
+              statistics,
+              Encoding::Options{},
+              subintsplit::kDefaultTuningConfig);
+          NIMBLE_CHECK(
+              library == copy,
+              "sisEstimateUnderTuning disagrees with estimateSize under the "
+              "default tuning");
+        }
+        subintsplit::TuningConfig tuning = subintsplit::kDefaultTuningConfig;
+        tuning.sectionCandidates = sectionCandidatesFlag();
+        start = Clock::now();
+        sisEstimate = sisEstimateUnderTuning<Elem>(
+            values.size(), values, statistics, Encoding::Options{}, tuning);
+        estimateNanos.push_back(elapsedNanos(start));
+      }
     }
     const bool estimateAdmits = sisEstimate.has_value();
 

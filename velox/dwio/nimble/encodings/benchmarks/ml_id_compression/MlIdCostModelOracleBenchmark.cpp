@@ -147,6 +147,7 @@
 #include <gflags/gflags.h>
 
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/BenchCommon.h"
+#include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/DriverSweep.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/ElemType.h"
 
 #include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
@@ -502,6 +503,27 @@ std::vector<size_t> parseSampleSizes(const std::string& spec) {
 // eight counted as a disagreement whatever the model had estimated. The
 // reported top-1 accuracy was measuring the gap between the two lists at least
 // as much as it was measuring the model.
+// The section codecs SubIntSplitEncoding::plannerSelectorConfig screens with
+// isAddressableSectionEncoding under an addressable setting.
+inline std::vector<EncodingType> allEncodingTypesForAddressability() {
+  return {
+      EncodingType::Trivial,
+      EncodingType::FixedBitWidth,
+      EncodingType::Constant,
+      EncodingType::MainlyConstant,
+      EncodingType::RLE,
+      EncodingType::Varint,
+      EncodingType::Dictionary,
+      EncodingType::SimdForBitpack,
+      EncodingType::PFOR,
+      EncodingType::BlockBitPacking,
+      EncodingType::Delta,
+      EncodingType::FOR,
+      EncodingType::FrequencyPartition,
+      EncodingType::Huffman,
+      EncodingType::DeltaBlock};
+}
+
 inline std::vector<CandidateEncoding> candidateEncodings() {
   return {
       {"Trivial", EncodingType::Trivial},
@@ -843,6 +865,18 @@ std::vector<SectionPlan> writerDerivedPlan(
   writerCfg.splitPenalty = columnTuning.selector.splitPenalty;
   writerCfg.costModelV2 = columnTuning.selector.costModelV2;
   writerCfg.sampleBlockSize = defaultSamplerConfig().blockSize;
+  // The writer's planner under an addressable section-candidate setting
+  // (SubIntSplitEncoding::plannerSelectorConfig): non-addressable section
+  // codecs are not priced.
+  if (isAddressableSetting(columnTuning.sectionCandidates)) {
+    for (const auto type : allEncodingTypesForAddressability()) {
+      if (!isAddressableSectionEncoding(type)) {
+        writerCfg.excludedEncodings.insert(type);
+      }
+    }
+    writerCfg.allowHuffman = false;
+    writerCfg.allowDeltaBlock = false;
+  }
   return selectSplitsRestricted(
              writerSample,
              kBits,
@@ -965,6 +999,15 @@ int runBenchmark() {
   columnTuning.selector.allowDeltaBlock = FLAGS_allow_delta_block;
   columnTuning.selector.splitPenalty = FLAGS_mlidc_sis_split_penalty;
   columnTuning.selector.costModelV2 = FLAGS_mlidc_sis_cost_model_v2;
+  // --mlidc_sis_section_candidates: the writer, the pinned encodes and every
+  // cell's nested selection run under it, and under an addressable setting the
+  // inventory below drops the non-addressable section codecs.
+  columnTuning.sectionCandidates = sectionCandidatesFlag();
+  const bool addressable = isAddressableSetting(columnTuning.sectionCandidates);
+  if (addressable) {
+    columnTuning.selector.allowHuffman = false;
+    columnTuning.selector.allowDeltaBlock = false;
+  }
   const facebook::nimble::Encoding::Options sectionOptions =
       sectionEncodingOptions(columnOptions, columnTuning);
 
@@ -977,6 +1020,9 @@ int runBenchmark() {
   AllowedEncodings allowed;
   for (const auto& candidate : candidates) {
     if (candidate.type == EncodingType::Huffman && !FLAGS_allow_huffman) {
+      continue;
+    }
+    if (addressable && !isAddressableSectionEncoding(candidate.type)) {
       continue;
     }
     allowed.insert(candidate.type);
@@ -1080,6 +1126,10 @@ int runBenchmark() {
   selectorCfg.splitPenalty = FLAGS_mlidc_sis_split_penalty;
   selectorCfg.costModelV2 = FLAGS_mlidc_sis_cost_model_v2;
   selectorCfg.sampleBlockSize = samplerCfg.blockSize;
+  if (addressable) {
+    selectorCfg.allowHuffman = false;
+    selectorCfg.allowDeltaBlock = false;
+  }
   const MetricFlags requiredFlags = allCostModelRequiredFlags();
 
   for (const auto& ds : datasets) {
@@ -1456,6 +1506,10 @@ int runBenchmark() {
                   // candidate list a section is offered. No extra encode -- the
                   // bytes are the ones just measured, and only the argmin
                   // changes.
+                  if (addressable &&
+                      allowed.count(candidates[ci].type) == 0) {
+                    continue;
+                  }
                   const auto readFactor =
                       sectionReadFactor(candidates[ci].type);
                   if (!readFactor.has_value() ||
