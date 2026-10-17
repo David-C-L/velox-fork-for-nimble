@@ -205,6 +205,74 @@ DEFINE_double(
     "selection would have chosen. Inert at --mlidc_sis_decode_weight=0, where "
     "the two plans are the same plan. Pass something large to reproduce the "
     "unbounded objective, which pays an uncompressed column for speed.");
+DEFINE_int32(
+    mlidc_sis_decode_cost_model,
+    0,
+    "subintsplit::DecodeCostWeighting::model: 0 prices section decode with "
+    "the original rate tables, 1 with the calibrated ones.");
+DEFINE_double(
+    mlidc_sis_section_read_nanos,
+    0.0,
+    "subintsplit::DecodeCostWeighting::sectionReadNanos: nanoseconds per row "
+    "read charged to every section that is not Constant. 0 charges nothing; "
+    "negative takes the calibrated figure for the pattern and read path.");
+DEFINE_double(
+    mlidc_sis_size_budget,
+    -1.0,
+    "subintsplit::DecodeCostWeighting::sizeBudget: the most estimated size, "
+    "as a fraction of the size-only plan's, the planner may spend on read "
+    "cost. Negative is off. When set, --mlidc_sis_decode_weight is ignored.");
+DEFINE_bool(
+    mlidc_sis_size_budget_strict,
+    false,
+    "subintsplit::TuningConfig::sizeBudgetOnEncodedBytes: holds "
+    "--mlidc_sis_size_budget to encoded bytes by encoding the size-only plan "
+    "and bisecting the budget ladder.");
+DEFINE_bool(
+    mlidc_sis_decode_weight_sections_only,
+    false,
+    "subintsplit::TuningConfig::decodeWeightSectionsOnly: applies the decode "
+    "weight to a section's own encoding choice and not to the streams below "
+    "it.");
+DEFINE_string(
+    mlidc_sis_decode_mix,
+    "",
+    "subintsplit::DecodeCostWeighting::mix: how much each access pattern "
+    "counts in the size budget's read cost, e.g. \"point:0.5,bulk:0.5\". "
+    "Patterns are point, bulk and range; one left out counts for nothing. "
+    "Empty prices --mlidc_sis_decode_access_pattern alone.");
+DEFINE_double(
+    mlidc_sis_max_pattern_slowdown,
+    0.0,
+    "subintsplit::DecodeCostWeighting::maxPatternSlowdown: the most any one "
+    "of point, bulk and range may be predicted slower than the size-only "
+    "plan, as a factor, under --mlidc_sis_size_budget_strict. 0 is no limit.");
+DEFINE_int32(
+    mlidc_sis_max_sections,
+    0,
+    "subintsplit::SelectorConfig::maxSections: most sections a plan may have "
+    "that are not Constant. 0 is unlimited.");
+DEFINE_double(
+    mlidc_sis_section_max_size_regression,
+    -1.0,
+    "subintsplit::TuningConfig::sectionMaxSizeRegression. Negative uses "
+    "--mlidc_sis_max_size_regression.");
+DEFINE_int32(
+    mlidc_sis_min_section_width,
+    1,
+    "subintsplit::SelectorConfig::minSectionWidth.");
+DEFINE_int32(
+    mlidc_sis_max_candidate_boundaries,
+    -1,
+    "subintsplit::SelectorConfig::maxCandidateBoundaries. Negative keeps the "
+    "library default.");
+DEFINE_int32(
+    mlidc_sis_time_planner_reps,
+    0,
+    "bench_compression only: when positive, times choosing the SubIntSplit "
+    "split for each dataset this many times (after two warm-ups) under the "
+    "planner and read-cost flags: sampling, costing the grid and the DP or "
+    "the budget search. Prints one planner_ms line per dataset.");
 DEFINE_bool(
     mlidc_dump_encoding,
     false,

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <memory>
 
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -68,6 +69,18 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   ~MainlyConstantEncodingView() override {
     this->releaseVectorBuffer(blockRanks_);
     this->releaseVectorBuffer(uncommon_);
+  }
+
+  /// Passes a caller's hint down in the child's own rows: a caller about to
+  /// read every row is about to read every uncommon value, and a child that
+  /// decodes whole on a long read has to be told so, since each piece of the
+  /// read asks it for only that piece's uncommon values.
+  void willRead(uint32_t rows) const final {
+    const uint64_t numOthers = otherValues_->rowCount();
+    otherValues_->willRead(
+        rows >= this->rowCount_
+            ? static_cast<uint32_t>(numOthers)
+            : static_cast<uint32_t>(numOthers * rows / this->rowCount_));
   }
 
  private:
@@ -145,10 +158,41 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
     if (length == 0) {
       return;
     }
+    uint32_t rank = uncommonBefore(offset);
+    // A long read takes its uncommon values in one read of the child and
+    // places them a word of flags at a time, visiting only the set bits, so
+    // the cost follows the uncommon rows and no branch depends on a row.
+    if (length > kBlockRows) {
+      const uint32_t numOthers = uncommonBefore(offset + length) - rank;
+      std::fill(output, output + length, commonValue_);
+      if (numOthers == 0) {
+        return;
+      }
+      const auto allOthers = std::make_unique<physicalType[]>(numOthers);
+      otherValues_->read(rank, numOthers, allOthers.get());
+      const uint32_t end = offset + length;
+      uint32_t next = 0;
+      for (uint32_t word = offset / 64; word <= (end - 1) / 64; ++word) {
+        uint64_t bits = uncommon_[word];
+        const uint32_t wordStart = word * 64;
+        if (wordStart < offset) {
+          bits &= ~uint64_t{0} << (offset - wordStart);
+        }
+        if (end - wordStart < 64) {
+          bits &= (uint64_t{1} << (end - wordStart)) - 1;
+        }
+        while (bits != 0) {
+          const uint32_t row =
+              wordStart + static_cast<uint32_t>(__builtin_ctzll(bits));
+          output[row - offset] = allOthers[next++];
+          bits &= bits - 1;
+        }
+      }
+      return;
+    }
     // A block of rows at a time: the uncommon values are read in bulk and
     // the common value filled around them.
     std::array<physicalType, kBlockRows> others;
-    uint32_t rank = uncommonBefore(offset);
     for (uint32_t done = 0; done < length;) {
       const uint32_t start = offset + done;
       const uint32_t count = std::min(kBlockRows, length - done);

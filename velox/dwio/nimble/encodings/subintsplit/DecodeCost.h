@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -69,6 +71,15 @@ inline bool paysSectionOpen(DecodeReadPath readPath) noexcept {
   return readPath == DecodeReadPath::CursorWithOpen ||
       readPath == DecodeReadPath::ViewWithOpen;
 }
+
+/// Which rate table prices decode.
+enum class DecodeCostModel : uint8_t {
+  /// cursorDecodeRate and viewDecodeRate.
+  kOriginal = 0,
+  /// calibratedDecodeRate: per-section costs fitted on whole-plan reads
+  /// through the view at 524,288 rows.
+  kCalibrated = 1,
+};
 
 /// How well a rate is supported by measurement. A model that cannot say this
 /// invites its weakest numbers to be read as its strongest.
@@ -397,6 +408,102 @@ inline DecodeRate decodeRate(
   return rate;
 }
 
+/// Nanoseconds per row read that one more section costs a read through
+/// `readPath` under `pattern`, whatever the section stores.
+///
+/// Point: the cost of the cheapest section measured, one whose view is an
+/// array filled when the stream is opened, so all of it is the per-section
+/// probe. Bulk and range: kViewAssemblyNanosPerRowPerSection, which the
+/// original model reports but never charges the split DP. The cursor paths
+/// have no calibrated figure and return the original assembly term.
+inline double calibratedSectionReadNanos(
+    DecodeAccessPattern pattern,
+    DecodeReadPath readPath) noexcept {
+  if (!readsThroughView(readPath)) {
+    return kAssemblyNanosPerRowPerSection;
+  }
+  switch (pattern) {
+    case DecodeAccessPattern::Point:
+    case DecodeAccessPattern::Gather:
+      return 12.0;
+    case DecodeAccessPattern::Bulk:
+    case DecodeAccessPattern::Range:
+      return kViewAssemblyNanosPerRowPerSection;
+  }
+  return 0.0;
+}
+
+/// The calibrated decode rate for `encodingType` under `pattern`, on
+/// `readPath`, excluding calibratedSectionReadNanos.
+///
+/// View path only; the cursor paths return the original rates. Each figure is
+/// a least-squares fit, on relative error, of hot reads of 251 distinct plans
+/// over eight columns at 524,288 rows against how many sections of each
+/// encoding the plan has (taz, 2026-10-10). Point is nanoseconds per probe
+/// and fits to a median 6% error; range is nanoseconds per row of a 64-row
+/// range (19%); bulk is nanoseconds per row of a full scan (20%, and up to
+/// 78% on a column held out of the fit, since a section's width matters
+/// there and is not modelled). Encodings no measured plan used keep their
+/// original rate.
+inline DecodeRate calibratedDecodeRate(
+    EncodingType encodingType,
+    DecodeAccessPattern pattern,
+    DecodeReadPath readPath) noexcept {
+  if (!readsThroughView(readPath)) {
+    return decodeRate(encodingType, pattern, readPath);
+  }
+  const auto fitted = [](double nanos) -> DecodeRate {
+    return {nanos, 0.0, DecodeCostConfidence::Measured};
+  };
+  if (encodingType == EncodingType::Constant) {
+    return fitted(0.0);
+  }
+  struct Fit {
+    EncodingType encodingType;
+    double point;
+    double range;
+    double bulk;
+  };
+  // Point is net of calibratedSectionReadNanos. Bulk figures the fit put at
+  // zero are held at 0.1: a section's width explains them, not its encoding.
+  static constexpr Fit kFits[] = {
+      {EncodingType::Delta, 0.0, 0.0, 0.1},
+      {EncodingType::Trivial, 34.0, 1.3, 0.1},
+      {EncodingType::FixedBitWidth, 51.0, 7.85, 0.84},
+      {EncodingType::Dictionary, 53.0, 0.56, 0.1},
+      {EncodingType::MainlyConstant, 56.0, 0.2, 0.92},
+      {EncodingType::BlockBitPacking, 57.0, 3.98, 0.75},
+      {EncodingType::PFOR, 60.0, 3.85, 0.49},
+      {EncodingType::FOR, 71.0, 3.37, 1.71},
+      {EncodingType::SimdForBitpack, 91.0, 4.41, 2.44},
+      {EncodingType::FrequencyPartition, 108.0, 9.01, 0.19},
+      {EncodingType::RLE, 178.0, 8.38, 1.45},
+  };
+  for (const auto& fit : kFits) {
+    if (fit.encodingType != encodingType) {
+      continue;
+    }
+    switch (pattern) {
+      case DecodeAccessPattern::Point:
+      case DecodeAccessPattern::Gather:
+        return fitted(fit.point);
+      case DecodeAccessPattern::Range:
+        return fitted(fit.range);
+      case DecodeAccessPattern::Bulk:
+        return fitted(fit.bulk);
+    }
+  }
+  // No measured plan used this encoding, so it keeps its original rate, net
+  // of the 31 ns probe the original point rates fold in.
+  DecodeRate rate = viewDecodeRate(encodingType, pattern);
+  if (pattern == DecodeAccessPattern::Point ||
+      pattern == DecodeAccessPattern::Gather) {
+    rate.baseNanosPerRow = std::max(0.0, rate.baseNanosPerRow - 31.0);
+  }
+  return rate;
+}
+// CALIBRATED_RATES_END
+
 /// Nanoseconds per row a section of `estimatedSizeBits` over `numValues` rows
 /// costs to decode, under `pattern`, on `readPath`.
 ///
@@ -438,11 +545,130 @@ decodeCostBits(double nanosPerRow, size_t numValues, double weight) noexcept {
 /// The default is the whole point: weight zero reproduces size-only selection
 /// bit for bit, so adding this to a call site changes nothing until someone
 /// asks for a change.
+/// The patterns DecodeCostWeighting::mix weighs, in its order.
+inline constexpr std::array<DecodeAccessPattern, 3> kMixPatterns{
+    DecodeAccessPattern::Point,
+    DecodeAccessPattern::Bulk,
+    DecodeAccessPattern::Range,
+};
+
 struct DecodeCostWeighting {
   double weight{0.0};
   DecodeAccessPattern accessPattern{DecodeAccessPattern::Bulk};
   DecodeReadPath readPath{DecodeReadPath::Cursor};
+  /// Which rate table prices a section's decode. kOriginal, the default,
+  /// leaves every price as it was.
+  DecodeCostModel model{DecodeCostModel::kOriginal};
+  /// Nanoseconds per row read charged to every section that is not Constant,
+  /// on top of its encoding's rate: what one more section costs a read
+  /// whatever it stores. Zero, the default, charges nothing. Negative takes
+  /// calibratedSectionReadNanos for the pattern and read path.
+  double sectionReadNanos{0.0};
+  /// The most estimated size, as a fraction of the size-only plan's, that the
+  /// planner may spend on read cost. When non-negative the planner ignores
+  /// `weight` and searches for the weight whose plan has the lowest predicted
+  /// read cost within the budget. Negative, the default, is off.
+  double sizeBudget{-1.0};
+  /// How much each access pattern counts in the size budget's read cost, in
+  /// the order of kMixPatterns (point, bulk, range). All zero, the default,
+  /// prices accessPattern alone. Otherwise each pattern's predicted cost is
+  /// divided by the size-only plan's cost under that pattern, so the
+  /// objective is a weighted mean of predicted slowdowns and the weights
+  /// compare like with like. Read only by the size budget.
+  std::array<double, 3> mix{};
+  /// `mix` resolved against the size-only plan: per pattern, the weight over
+  /// that plan's predicted nanoseconds. Set by the planner; when any entry is
+  /// non-zero a section's decode cost is the mixScale-weighted sum of its
+  /// per-pattern costs, a pure number in which the size-only plan costs 1.
+  std::array<double, 3> mixScale{};
+  /// The most any one pattern (point, bulk or range) may be predicted slower
+  /// than the size-only plan, as a factor, for a plan the encoded-bytes
+  /// budget may settle on. 0, the default, is no limit.
+  double maxPatternSlowdown{0.0};
+
+  /// Whether any decode pricing is requested.
+  bool active() const noexcept {
+    return weight != 0.0 || sizeBudget >= 0.0;
+  }
 };
+
+/// The per-section read cost `weighting` charges, resolving a negative
+/// sectionReadNanos to the calibrated figure.
+inline double sectionReadNanosFor(const DecodeCostWeighting& weighting) noexcept {
+  return weighting.sectionReadNanos >= 0.0
+      ? weighting.sectionReadNanos
+      : calibratedSectionReadNanos(weighting.accessPattern, weighting.readPath);
+}
+
+/// Nanoseconds per row read a section costs under `weighting` for `pattern`:
+/// its encoding's rate from the weighting's rate table, plus the per-section
+/// term when the section is not Constant.
+inline double patternDecodeNanosPerRow(
+    EncodingType encodingType,
+    const DecodeCostWeighting& weighting,
+    DecodeAccessPattern pattern,
+    double estimatedSizeBits,
+    size_t numValues) noexcept {
+  if (numValues == 0 || !std::isfinite(estimatedSizeBits)) {
+    return 0.0;
+  }
+  double nanos = 0.0;
+  if (weighting.model == DecodeCostModel::kCalibrated) {
+    const DecodeRate rate =
+        calibratedDecodeRate(encodingType, pattern, weighting.readPath);
+    const double bytesPerRow =
+        estimatedSizeBits / 8.0 / static_cast<double>(numValues);
+    nanos = rate.baseNanosPerRow + rate.nanosPerEncodedByteRow * bytesPerRow;
+  } else {
+    nanos = decodeNanosPerRow(
+        encodingType,
+        pattern,
+        weighting.readPath,
+        estimatedSizeBits,
+        numValues);
+  }
+  if (encodingType != EncodingType::Constant &&
+      weighting.sectionReadNanos != 0.0) {
+    nanos += weighting.sectionReadNanos >= 0.0
+        ? weighting.sectionReadNanos
+        : calibratedSectionReadNanos(pattern, weighting.readPath);
+  }
+  return nanos;
+}
+
+/// What a section costs to read under `weighting`: nanoseconds per row read
+/// for its accessPattern, or, once a mix has been resolved, the weighted sum
+/// of its per-pattern costs relative to the size-only plan. With the default
+/// model, a zero per-section term and no mix this is decodeNanosPerRow above,
+/// bit for bit.
+inline double decodeNanosPerRow(
+    EncodingType encodingType,
+    const DecodeCostWeighting& weighting,
+    double estimatedSizeBits,
+    size_t numValues) noexcept {
+  if (weighting.mixScale[0] == 0.0 && weighting.mixScale[1] == 0.0 &&
+      weighting.mixScale[2] == 0.0) {
+    return patternDecodeNanosPerRow(
+        encodingType,
+        weighting,
+        weighting.accessPattern,
+        estimatedSizeBits,
+        numValues);
+  }
+  double blended = 0.0;
+  for (size_t i = 0; i < kMixPatterns.size(); ++i) {
+    if (weighting.mixScale[i] != 0.0) {
+      blended += weighting.mixScale[i] *
+          patternDecodeNanosPerRow(
+              encodingType,
+              weighting,
+              kMixPatterns[i],
+              estimatedSizeBits,
+              numValues);
+    }
+  }
+  return blended;
+}
 
 /// The whole-plan decode cost of sections whose individual costs are
 /// `perSectionNanosPerRow`.

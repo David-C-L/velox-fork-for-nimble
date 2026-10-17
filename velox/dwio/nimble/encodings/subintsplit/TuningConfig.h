@@ -94,6 +94,28 @@ struct TuningConfig {
   /// selection. Inert at the default decode weight of zero.
   double maxSizeRegression{0.05};
 
+  /// maxSizeRegression for a section's own encoding selection, when the
+  /// section should be held to a different bound from the plan. Negative, the
+  /// default, uses maxSizeRegression.
+  double sectionMaxSizeRegression{-1.0};
+
+  /// Applies decode weighting to each section's own encoding choice only;
+  /// see Options::decodeWeightSectionsOnly. Off by default.
+  bool decodeWeightSectionsOnly{false};
+
+  /// Holds a size budget (selector.decodeWeighting.sizeBudget) to encoded
+  /// bytes instead of the planner's estimate. The column is encoded size-only
+  /// first, then at steps of the budget ladder chosen by bisection, and the
+  /// fastest-reading step whose bytes are within the budget of the size-only
+  /// bytes is kept. Costs a few extra encodes. Off by default.
+  bool sizeBudgetOnEncodedBytes{false};
+
+  /// Set by the encoder once a size budget (selector.decodeWeighting
+  /// .sizeBudget) has been resolved to a decode weight: the plan handed over
+  /// is already inside the budget, so it is not compared with the size-only
+  /// plan again. Never set by a caller.
+  bool decodeWeightResolved{false};
+
   /// Executor sections are encoded on concurrently. Null encodes them one
   /// after another on the calling thread.
   folly::Executor* sectionExecutor{nullptr};

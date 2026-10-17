@@ -18,6 +18,7 @@
 
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
 
+#include <array>
 #include <algorithm>
 #include <iostream>
 #include <memory>
@@ -303,6 +304,71 @@ inline void applyPlannerFlags(subintsplit::TuningConfig& tuning) {
   }
 }
 
+/// Parses --mlidc_sis_decode_mix into DecodeCostWeighting::mix's order
+/// (point, bulk, range).
+inline std::array<double, 3> decodeMixFlag() {
+  std::array<double, 3> mix{};
+  std::string_view rest{FLAGS_mlidc_sis_decode_mix};
+  while (!rest.empty()) {
+    const auto comma = rest.find(',');
+    const std::string_view entry = rest.substr(0, comma);
+    rest = comma == std::string_view::npos ? std::string_view{}
+                                           : rest.substr(comma + 1);
+    const auto colon = entry.find(':');
+    NIMBLE_CHECK(
+        colon != std::string_view::npos,
+        "--mlidc_sis_decode_mix entries are pattern:weight: {}",
+        entry);
+    const std::string_view name = entry.substr(0, colon);
+    const double weight = std::stod(std::string{entry.substr(colon + 1)});
+    NIMBLE_CHECK(
+        weight >= 0.0, "--mlidc_sis_decode_mix weights are not negative.");
+    if (name == "point") {
+      mix[0] = weight;
+    } else if (name == "bulk") {
+      mix[1] = weight;
+    } else {
+      NIMBLE_CHECK(
+          name == "range",
+          "--mlidc_sis_decode_mix patterns are point, bulk and range: {}",
+          name);
+      mix[2] = weight;
+    }
+  }
+  return mix;
+}
+
+/// Applies the decode-weighting and read-cost flags. Their defaults leave the
+/// tuning as the library builds it, so every driver's selection is unchanged
+/// unless a flag is set.
+inline void applyReadCostFlags(subintsplit::TuningConfig& tuning) {
+  tuning.selector.decodeWeighting = {
+      .weight = FLAGS_mlidc_sis_decode_weight,
+      .accessPattern = static_cast<subintsplit::DecodeAccessPattern>(
+          FLAGS_mlidc_sis_decode_access_pattern),
+      .readPath = static_cast<subintsplit::DecodeReadPath>(
+          FLAGS_mlidc_sis_decode_read_path),
+      .model = static_cast<subintsplit::DecodeCostModel>(
+          FLAGS_mlidc_sis_decode_cost_model),
+      .sectionReadNanos = FLAGS_mlidc_sis_section_read_nanos,
+      .sizeBudget = FLAGS_mlidc_sis_size_budget,
+      .mix = decodeMixFlag(),
+      .maxPatternSlowdown = FLAGS_mlidc_sis_max_pattern_slowdown,
+  };
+  tuning.maxSizeRegression = FLAGS_mlidc_sis_max_size_regression;
+  tuning.sectionMaxSizeRegression =
+      FLAGS_mlidc_sis_section_max_size_regression;
+  tuning.selector.maxSections = FLAGS_mlidc_sis_max_sections;
+  tuning.sizeBudgetOnEncodedBytes = FLAGS_mlidc_sis_size_budget_strict;
+  tuning.decodeWeightSectionsOnly =
+      FLAGS_mlidc_sis_decode_weight_sections_only;
+  tuning.selector.minSectionWidth = FLAGS_mlidc_sis_min_section_width;
+  if (FLAGS_mlidc_sis_max_candidate_boundaries >= 0) {
+    tuning.selector.maxCandidateBoundaries =
+        static_cast<size_t>(FLAGS_mlidc_sis_max_candidate_boundaries);
+  }
+}
+
 /// Encodes data with one encoder, or returns nullptr after writing a skip row.
 ///
 /// An encoder that cannot represent a dataset throws from its factory, which is
@@ -343,16 +409,7 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
   if (auto allowed = sisAllowedEncodings(); !allowed.empty()) {
     tuning.allowedEncodings = std::move(allowed);
   }
-  // Zero by default, so every driver's selection is unchanged unless the flag
-  // is set; reaches every arm through the tuning each factory is handed.
-  tuning.selector.decodeWeighting = {
-      .weight = FLAGS_mlidc_sis_decode_weight,
-      .accessPattern = static_cast<subintsplit::DecodeAccessPattern>(
-          FLAGS_mlidc_sis_decode_access_pattern),
-      .readPath = static_cast<subintsplit::DecodeReadPath>(
-          FLAGS_mlidc_sis_decode_read_path),
-  };
-  tuning.maxSizeRegression = FLAGS_mlidc_sis_max_size_regression;
+  applyReadCostFlags(tuning);
   tuning.rowFrame = FLAGS_mlidc_sis_row_frame;
   applyPlannerFlags(tuning);
   // Admission and the estimate guards decide whether a stream picks

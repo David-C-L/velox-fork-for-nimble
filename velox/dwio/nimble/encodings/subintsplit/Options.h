@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 #include "velox/dwio/nimble/encodings/selection/EncodingIdentifier.h"
@@ -168,6 +169,24 @@ struct Options {
   /// The most encoded size, as a fraction, that decode weighting may give up
   /// against what size-only selection would have chosen.
   double maxSizeRegression{0.05};
+
+  /// maxSizeRegression for a whole plan, where a planner priced with these
+  /// options bounds one. Negative, the default, uses maxSizeRegression.
+  double planMaxSizeRegression{-1.0};
+
+  /// The rate table section decode is costed with when decodeWeight is
+  /// non-zero. See DecodeCostWeighting::model.
+  DecodeCostModel decodeCostModel{DecodeCostModel::kOriginal};
+
+  /// Applies decodeWeight to a section's own encoding choice only, leaving
+  /// the streams below the section to be chosen on size. Off by default.
+  bool decodeWeightSectionsOnly{false};
+
+  /// See DecodeCostWeighting::mixScale.
+  std::array<double, 3> decodeMixScale{};
+
+  /// See DecodeCostWeighting::sectionReadNanos.
+  double decodeSectionReadNanos{0.0};
 
   /// How top-level selection admits SubIntSplit. kEstimate, the default,
   /// keeps SubIntSplitEncoding::estimateSize competing with the other
