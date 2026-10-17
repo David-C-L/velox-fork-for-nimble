@@ -2143,18 +2143,26 @@ std::vector<EncoderEntry<T>> buildDefaultEncoders() {
   // the OpenZL-aware split: sections priced by the compressor that stores
   // them. Without the pricing flag it is the same storage under the default
   // split, the control that separates the plan from the storage.
-  {
+  // The +view twin reads the same bytes through SubIntSplitEncodingView.
+  for (const bool view : {false, true}) {
     EncoderEntry<T> entry;
-    entry.name = "SIS/trivial";
+    entry.name = view ? "SIS/trivial+view" : "SIS/trivial";
     entry.family = "SubIntSplit";
-    entry.variant = "trivial_sections";
+    entry.variant = view ? "trivial_sections_view" : "trivial_sections";
     entry.inventory = "trivial";
     entry.isSequential = false;
-    entry.fastSkip = false;
-    entry.randomAccess = false;
-    entry.factory = [](const Vector<T>& data,
-                       const Encoding::Options& opts,
-                       const subintsplit::TuningConfig& tuning) {
+    entry.fastSkip = view;
+    entry.randomAccess = view;
+    entry.factory = [view](
+                        const Vector<T>& data,
+                        const Encoding::Options& opts,
+                        const subintsplit::TuningConfig& tuning) {
+      if (view) {
+        auto impl = std::make_unique<
+            NimbleViewBenchTargetImpl<SubIntSplitEncoding<T>>>();
+        impl->encodeWith(data, opts, tuning, /*realNestedSelection=*/false);
+        return std::unique_ptr<NimbleBenchTargetBase<T>>(std::move(impl));
+      }
       auto impl =
           std::make_unique<NimbleBenchTargetImpl<SubIntSplitEncoding<T>>>();
       impl->target.encode(data, opts, tuning, /*realNestedSelection=*/false);
