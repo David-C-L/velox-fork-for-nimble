@@ -2097,6 +2097,10 @@ std::string_view SubIntSplitEncoding<T>::encodeResiduals(
 
   NIMBLE_CHECK(
       !segments.empty(), "SubIntSplitEncoding: selector returned no segments");
+  if (tuning.selector.planObserver) {
+    tuning.selector.planObserver(
+        std::span<const subintsplit::SectionPlan>(segments), rowFrame.active());
+  }
   uint8_t splitCount = static_cast<uint8_t>(segments.size());
 
   // Encode each section into a temporary buffer.
@@ -2140,7 +2144,16 @@ std::string_view SubIntSplitEncoding<T>::encodeResiduals(
                                      uint8_t storageBytes,
                                      const auto& sectionValueAt,
                                      Buffer& targetBuffer,
-                                     const Encoding::Options& targetOptions) {
+                                     const Encoding::Options& sharedOptions) {
+    // A section the planner priced as stored raw (SectionPlan::storeRaw) is
+    // held to Trivial; every other section is selected as usual.
+    std::optional<Encoding::Options> rawOptions;
+    if (segments[s].storeRaw) {
+      rawOptions.emplace(sharedOptions);
+      rawOptions->subIntSplit.storeSectionRaw = true;
+    }
+    const Encoding::Options& targetOptions =
+        rawOptions.has_value() ? *rawOptions : sharedOptions;
     std::string_view encoded;
     switch (storageBytes) {
       case 1: {

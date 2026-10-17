@@ -929,6 +929,10 @@ struct SectionCost {
   /// Index of this cell's candidate list in a SectionCandidateGrid, or -1
   /// where none was recorded.
   int32_t candidateIndex{-1};
+  /// Evaluation only: the section is to be stored as its raw narrowed values
+  /// (Trivial) rather than by section selection. Set only by
+  /// SelectorConfig::sectionChoicePricer; see SectionPlan::storeRaw.
+  bool storeRaw{false};
 };
 
 /// One encoding a section could be given: its estimated size on the sample

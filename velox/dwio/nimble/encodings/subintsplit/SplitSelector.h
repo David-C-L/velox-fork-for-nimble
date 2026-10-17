@@ -53,6 +53,15 @@ namespace facebook::nimble::subintsplit {
 /// Default set-rate threshold for boundary pruning.
 constexpr double kBoundaryPruneThreshold = 0.001;
 
+/// What SelectorConfig::sectionChoicePricer returns for one candidate
+/// section: its price in bits for the sample, the encoding it expects, and
+/// whether that price is the section stored raw.
+struct SectionChoice {
+  double sizeBits{std::numeric_limits<double>::infinity()};
+  EncodingType encoding{EncodingType::Trivial};
+  bool storeRaw{false};
+};
+
 struct SelectorConfig {
   int minSectionWidth{1};
   double splitPenalty{10.0}; // extra bits charged per additional split boundary
@@ -121,9 +130,23 @@ struct SelectorConfig {
   /// the DP are unchanged. Empty, the default, leaves every plan unchanged.
   std::function<double(std::span<const uint64_t>, int, size_t)>
       sectionSizePricer{};
-  /// Names sectionSizePricer for encode-cache keys and logs. Read only when
-  /// sectionSizePricer is set.
+  /// Evaluation only. As sectionSizePricer (same arguments, same scaling),
+  /// but the pricer also says how the section is to be stored: with storeRaw
+  /// set the planned section is stored as its raw narrowed values
+  /// (SectionPlan::storeRaw), otherwise section selection encodes it as
+  /// usual. Lets a pricer offer each section the cheaper of the two. Takes
+  /// precedence over sectionSizePricer. Empty, the default, leaves every plan
+  /// unchanged.
+  std::function<SectionChoice(std::span<const uint64_t>, int, size_t)>
+      sectionChoicePricer{};
+  /// Names sectionSizePricer or sectionChoicePricer for encode-cache keys
+  /// and logs. Read only when one of them is set.
   std::string sectionSizePricerName{};
+  /// Evaluation only. Called by the encoder with each plan it is about to
+  /// encode (after planning or replay, before the whole-value fallback is
+  /// weighed) and whether the plan is on a row frame, so a driver can report
+  /// per-section choices. Empty, the default, is never called.
+  std::function<void(std::span<const SectionPlan>, bool)> planObserver{};
 };
 
 /// Extra bits the DP charges each section after the first.
@@ -543,7 +566,8 @@ inline std::vector<SectionCost> buildSectionCostGrid(
   // not doing anything wrong.
   // A section size pricer reads only the section's values, so the metrics
   // the cost models need are not collected for it.
-  const bool priced = static_cast<bool>(cfg.sectionSizePricer);
+  const bool priced = static_cast<bool>(cfg.sectionSizePricer) ||
+      static_cast<bool>(cfg.sectionChoicePricer);
   const bool rangeCounts =
       !priced && numSamples <= MetricCollector::kUniqueCountCap;
   std::optional<BitRangeCounter> counter;
@@ -785,6 +809,7 @@ inline SelectorResult selectSplitsOverGrid(
     plan.bitEnd = idx - 1;
     plan.encoding = chosen[idx];
     const SectionCost& cell = bestCost[start * sz + (idx - 1)];
+    plan.storeRaw = cell.storeRaw;
     plan.cost = cell.weightedBits;
     plan.sizeCostBits = cell.sizeBits;
     plan.decodeNanosPerRow = cell.decodeNanosPerRow;
@@ -856,12 +881,27 @@ inline auto restrictedSectionCostFn(
           costModelV2 = cfg.costModelV2,
           sampleBlockSize = cfg.sampleBlockSize,
           deltaCostModelV2 = cfg.deltaCostModelV2,
-          pricer = cfg.sectionSizePricer](
+          pricer = cfg.sectionSizePricer,
+          choicePricer = cfg.sectionChoicePricer](
              const SectionMetrics& m,
              size_t numValues,
              size_t streamCount,
              int bitWidth,
              const std::vector<uint64_t>& segValues) noexcept {
+    if (choicePricer) {
+      // See SelectorConfig::sectionChoicePricer.
+      const SectionChoice choice = choicePricer(
+          std::span<const uint64_t>(segValues.data(), segValues.size()),
+          bitWidth,
+          streamCount);
+      SectionCost cell;
+      cell.sizeBits = choice.sizeBits;
+      cell.weightedBits = cell.sizeBits;
+      cell.decodeNanosPerRow = 0.0;
+      cell.encoding = choice.encoding;
+      cell.storeRaw = choice.storeRaw;
+      return cell;
+    }
     if (pricer) {
       // See SelectorConfig::sectionSizePricer.
       SectionCost cell;
@@ -1285,6 +1325,7 @@ inline std::vector<std::vector<SectionPlan>> kBestSplits(
       segment.bitStart = entry.prevPosition;
       segment.bitEnd = position - 1;
       segment.encoding = cell.encoding;
+      segment.storeRaw = cell.storeRaw;
       segment.cost = cell.weightedBits;
       segment.sizeCostBits = cell.sizeBits;
       segment.decodeNanosPerRow = cell.decodeNanosPerRow;

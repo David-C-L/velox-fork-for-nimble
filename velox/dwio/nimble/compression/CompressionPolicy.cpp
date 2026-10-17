@@ -56,6 +56,8 @@ CompressionConfig ConfiguredCompressionPolicy::config() const {
         compressionOptions_.openzlDecompressionLevel;
     config.parameters.openzl.formatVersion =
         compressionOptions_.openzlFormatVersion;
+    config.parameters.openzl.selectNumericGraph =
+        compressionOptions_.openzlSelectNumericGraph;
     return config;
   }
 
@@ -134,6 +136,8 @@ CompressionConfig ReplayedCompressionPolicy::config() const {
         compressionOptions_.openzlDecompressionLevel;
     config.parameters.openzl.formatVersion =
         compressionOptions_.openzlFormatVersion;
+    config.parameters.openzl.selectNumericGraph =
+        compressionOptions_.openzlSelectNumericGraph;
     return config;
   }
 

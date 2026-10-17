@@ -21,7 +21,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -29,12 +31,17 @@
 #include <string_view>
 #include <vector>
 
+#include <gflags/gflags.h>
+
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/compression/Compression.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/OpenZLBenchTarget.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/SubstreamCompression.h"
 #include "velox/dwio/nimble/encodings/subintsplit/SplitSelector.h"
+
+DECLARE_string(mlidc_sis_openzl_extrapolate);
+DECLARE_int64(mlidc_sis_openzl_extrapolate_n1);
 
 /// OpenZL-aware split selection (evaluation only).
 ///
@@ -142,10 +149,16 @@ inline size_t sectionCompressedBytes(
   }
 }
 
-/// Parses --mlidc_sis_openzl_pricing. Empty or "off" disables.
+/// --mlidc_sis_openzl_pricing=best_of: prices each section as the cheaper of
+/// the nimble pricer above (raw) and the section encoded by section selection
+/// with its streams compressed by the same OpenZL compressor (encoded).
+inline constexpr std::string_view kOpenZLBestOf{"best_of"};
+
+/// Parses --mlidc_sis_openzl_pricing. Empty, "off" and "best_of" (installed
+/// by installOpenZLBestOfPricer instead) give nullopt.
 inline std::optional<OpenZLPricerGraph> parseOpenZLPricerGraph(
     const std::string& name) {
-  if (name.empty() || name == "off") {
+  if (name.empty() || name == "off" || name == kOpenZLBestOf) {
     return std::nullopt;
   }
   if (name == "nimble") {
@@ -153,16 +166,153 @@ inline std::optional<OpenZLPricerGraph> parseOpenZLPricerGraph(
   }
   NIMBLE_CHECK(
       name == "select_numeric",
-      "--mlidc_sis_openzl_pricing must be off, nimble or select_numeric: {}",
+      "--mlidc_sis_openzl_pricing must be off, nimble, select_numeric or "
+      "best_of: {}",
       name);
   return OpenZLPricerGraph::kSelectNumeric;
 }
 
-/// Installs the OpenZL pricer on `cfg`. See the file comment.
+/// --mlidc_sis_openzl_extrapolate: how a section's OpenZL size is carried
+/// from the sample to the stream. kOff scales the sample's bytes by
+/// rows / sample (with the header handling of each pricer), the default.
+/// kLinear and kPower size the section at two nested samples, the planner
+/// sample (n2 rows) and every k-th of its blocks (n1 rows, k = n2 / n1,
+/// which is the sampler's own n1-row sample up to rounding), and fit
+///   kLinear  size(n) = a + b * n through both points, and
+///   kPower   size(n) = c * n^alpha, alpha clamped to (0, 1],
+/// then predict the size at the stream's row count N.
+enum class SampleExtrapolation { kOff, kLinear, kPower };
+
+struct ExtrapolationConfig {
+  SampleExtrapolation mode{SampleExtrapolation::kOff};
+  /// Rows of the smaller sample (--mlidc_sis_openzl_extrapolate_n1).
+  size_t smallRows{2048};
+  /// The sampler's block size, so the smaller sample takes whole blocks.
+  size_t blockSize{128};
+
+  bool active() const {
+    return mode != SampleExtrapolation::kOff;
+  }
+};
+
+inline SampleExtrapolation parseSampleExtrapolation(const std::string& name) {
+  if (name.empty() || name == "off") {
+    return SampleExtrapolation::kOff;
+  }
+  if (name == "linear") {
+    return SampleExtrapolation::kLinear;
+  }
+  NIMBLE_CHECK(
+      name == "power",
+      "--mlidc_sis_openzl_extrapolate must be off, linear or power: {}",
+      name);
+  return SampleExtrapolation::kPower;
+}
+
+/// Every k-th block of `values`, k = round(values.size() / smallRows). Empty
+/// when k < 2, i.e. when the planner sample is not at least twice n1.
+inline std::vector<uint64_t> nestedSubsample(
+    std::span<const uint64_t> values,
+    const ExtrapolationConfig& cfg) {
+  std::vector<uint64_t> out;
+  const size_t k = cfg.smallRows == 0
+      ? 0
+      : (values.size() + cfg.smallRows / 2) / cfg.smallRows;
+  const size_t block = std::max<size_t>(cfg.blockSize, 1);
+  if (k < 2) {
+    return out;
+  }
+  for (size_t start = 0, index = 0; start < values.size();
+       start += block, ++index) {
+    if (index % k == 0) {
+      const size_t end = std::min(start + block, values.size());
+      out.insert(out.end(), values.begin() + start, values.begin() + end);
+    }
+  }
+  return out;
+}
+
+/// Predicted bytes at `streamRows` from `bytes1` at `rows1` and `bytes2` at
+/// `rows2` (rows1 < rows2). Never below bytes2: a stream holding the sample
+/// is not smaller than it.
+inline double extrapolatedBytes(
+    SampleExtrapolation mode,
+    double rows1,
+    double bytes1,
+    double rows2,
+    double bytes2,
+    double streamRows) {
+  double predicted = bytes2 * streamRows / rows2;
+  if (mode == SampleExtrapolation::kLinear) {
+    const double slope = std::max((bytes2 - bytes1) / (rows2 - rows1), 0.0);
+    predicted = bytes2 + slope * (streamRows - rows2);
+  } else if (mode == SampleExtrapolation::kPower) {
+    double alpha = (bytes1 > 0.0 && bytes2 > 0.0)
+        ? std::log(bytes2 / bytes1) / std::log(rows2 / rows1)
+        : 1.0;
+    alpha = std::clamp(alpha, 1e-3, 1.0);
+    predicted = bytes2 * std::pow(streamRows / rows2, alpha);
+  }
+  return std::max(predicted, bytes2);
+}
+
+/// The price in sample bits for `bytesAt(sample)` extrapolated to the stream:
+/// the grid scales a price by streamRows / sampleRows, so the prediction is
+/// scaled down by the same factor. Falls back to plain scaling (bytes2) when
+/// no nested subsample exists.
+template <typename BytesAt>
+double extrapolatedSampleBits(
+    const ExtrapolationConfig& cfg,
+    std::span<const uint64_t> values,
+    size_t fullCount,
+    double bytes2,
+    BytesAt&& bytesAt) {
+  const double rows2 = static_cast<double>(values.size());
+  const double streamRows =
+      static_cast<double>(std::max<size_t>(fullCount, values.size()));
+  const auto small = nestedSubsample(values, cfg);
+  if (small.empty()) {
+    return 8.0 * bytes2;
+  }
+  const double bytes1 = bytesAt(
+      std::span<const uint64_t>(small.data(), small.size()));
+  const double predicted = extrapolatedBytes(
+      cfg.mode,
+      static_cast<double>(small.size()),
+      bytes1,
+      rows2,
+      bytes2,
+      streamRows);
+  return 8.0 * predicted * rows2 / streamRows;
+}
+
+/// The extrapolation the flags ask for, on a sampler of `blockSize`.
+inline ExtrapolationConfig extrapolationFromFlags(size_t blockSize) {
+  return {
+      .mode = parseSampleExtrapolation(FLAGS_mlidc_sis_openzl_extrapolate),
+      .smallRows = static_cast<size_t>(
+          std::max<int64_t>(FLAGS_mlidc_sis_openzl_extrapolate_n1, 0)),
+      .blockSize = blockSize};
+}
+
+/// Cache-key and log suffix for an active extrapolation.
+inline std::string extrapolationSuffix(const ExtrapolationConfig& cfg) {
+  if (!cfg.active()) {
+    return {};
+  }
+  return std::string(
+             cfg.mode == SampleExtrapolation::kLinear ? "_xlinear" : "_xpower") +
+      "_n1_" + std::to_string(cfg.smallRows);
+}
+
+/// Installs the OpenZL pricer on `cfg`. See the file comment. With
+/// `extrapolation` active the header amortisation is not applied: the fit's
+/// fixed part takes its place.
 inline void installOpenZLSectionPricer(
     subintsplit::SelectorConfig& cfg,
     OpenZLPricerGraph graph,
-    bool amortiseHeader) {
+    bool amortiseHeader,
+    const ExtrapolationConfig& extrapolation = {}) {
   // A one-value frame per storage width: the header part of any frame.
   std::array<double, 4> headerBytes{};
   if (amortiseHeader) {
@@ -173,13 +323,33 @@ inline void installOpenZLSectionPricer(
           sectionCompressedBytes(graph, zero, widths[i]));
     }
   }
-  cfg.sectionSizePricer = [graph, headerBytes](
+  cfg.sectionSizePricer = [graph, headerBytes, extrapolation](
                               std::span<const uint64_t> values,
                               int bitWidth,
                               size_t fullCount) -> double {
     const auto start = std::chrono::steady_clock::now();
     const double bytes =
         static_cast<double>(sectionCompressedBytes(graph, values, bitWidth));
+    if (extrapolation.active()) {
+      const double bits = extrapolatedSampleBits(
+          extrapolation,
+          values,
+          fullCount,
+          bytes,
+          [graph, bitWidth](std::span<const uint64_t> small) {
+            return static_cast<double>(
+                sectionCompressedBytes(graph, small, bitWidth));
+          });
+      auto& stats = sectionPricerStats();
+      stats.calls.fetch_add(1, std::memory_order_relaxed);
+      stats.nanos.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count()),
+          std::memory_order_relaxed);
+      return bits;
+    }
     const int storage = pricerStorageBytes(bitWidth);
     const double header =
         headerBytes[storage == 1 ? 0 : storage == 2 ? 1 : storage == 4 ? 2 : 3];
@@ -204,7 +374,216 @@ inline void installOpenZLSectionPricer(
                                   graph == OpenZLPricerGraph::kNimble
                                       ? "openzl_nimble"
                                       : "openzl_select_numeric") +
-      (amortiseHeader ? "" : "_noamort");
+      (amortiseHeader ? "" : "_noamort") + extrapolationSuffix(extrapolation);
+}
+
+/// What a section's sampled values encode to under section selection, with
+/// every stream compressed by Nimble's OpenZL compressor: the bytes and the
+/// encoding selection picked for the section itself.
+struct EncodedSectionBytes {
+  size_t bytes{0};
+  EncodingType encoding{EncodingType::Trivial};
+};
+
+/// Narrows `values` to U, as SubIntSplit stores a section, and encodes them
+/// exactly as the realNested write path encodes a section: the nested policy
+/// BenchEncodingSelectionPolicy hands a SubIntSplit section (realNested
+/// selection, OpenZL on every stream, --mlidc_sis_allowed_encodings and
+/// --mlidc_sis_withdraw_nested_encodings honoured), the section options the
+/// encoder passes, and EncodingFactory::encode, as encodeNested does.
+template <typename U>
+EncodedSectionBytes encodedSectionBytes(
+    std::span<const uint64_t> values,
+    const Encoding::Options& sectionOptions) {
+  std::vector<U> narrowed(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    narrowed[i] = static_cast<U>(values[i]);
+  }
+  const std::span<const U> data(narrowed.data(), narrowed.size());
+  BenchEncodingSelectionPolicy<uint64_t> parent{
+      CompressionType::OpenZL, /*realNestedSelection=*/true};
+  auto policy = std::unique_ptr<EncodingSelectionPolicy<U>>(
+      static_cast<EncodingSelectionPolicy<U>*>(
+          parent
+              .template create<U>(
+                  EncodingType::SubIntSplit, NestedEncodingIdentifier{0})
+              .release()));
+  // Selects and encodes as EncodingSelection::encodeNested does.
+  Buffer buffer{pricerPool()};
+  const auto encoded = EncodingFactory::encode<U>(
+      std::move(policy), data, buffer, sectionOptions);
+  return {encoded.size(), EncodingPrefix::encodingType(encoded)};
+}
+
+inline EncodedSectionBytes encodedSectionBytesAt(
+    std::span<const uint64_t> values,
+    int bitWidth,
+    const Encoding::Options& sectionOptions) {
+  switch (pricerStorageBytes(bitWidth)) {
+    case 1:
+      return encodedSectionBytes<uint8_t>(values, sectionOptions);
+    case 2:
+      return encodedSectionBytes<uint16_t>(values, sectionOptions);
+    case 4:
+      return encodedSectionBytes<uint32_t>(values, sectionOptions);
+    default:
+      return encodedSectionBytes<uint64_t>(values, sectionOptions);
+  }
+}
+
+/// How the encoded option's fixed bytes (encoding headers, one OpenZL frame
+/// per stream, a dictionary that has stopped growing) are told apart from
+/// the bytes that grow with the rows.
+enum class EncodedHeaderModel {
+  /// No fixed part: the sample's whole encoding (all its streams, compressed)
+  /// is scaled to the stream, as every closed-form price is. The default.
+  kScale,
+  /// Encoded at the whole sample and at its first half: a + b * rows through
+  /// both points, a (clamped to [0, min of the two]) charged once per stream
+  /// and the rest scaled. A variant: an encoding whose sample bytes grow
+  /// sublinearly (a dictionary, runs, deltas that repeat within the sample's
+  /// blocks) gets a large a and is badly underpriced at full length.
+  kAffine,
+};
+
+inline EncodedHeaderModel parseEncodedHeaderModel(const std::string& name) {
+  if (name == "affine") {
+    return EncodedHeaderModel::kAffine;
+  }
+  NIMBLE_CHECK(
+      name == "scale",
+      "--mlidc_sis_openzl_best_of_encoded_header must be scale or affine: {}",
+      name);
+  return EncodedHeaderModel::kScale;
+}
+
+/// Installs the best-of pricer on `cfg` (--mlidc_sis_openzl_pricing=best_of):
+/// each candidate section is priced as the cheaper of
+///   raw      the nimble pricer above, exactly as installOpenZLSectionPricer
+///            builds it (Arm B's price), and
+///   encoded  encodedSectionBytesAt on the same sample values, its fixed
+///            bytes separated from the per-row ones by `headerModel`,
+/// and the plan records which won (SectionPlan::storeRaw), so the encoder
+/// stores raw-priced sections Trivial and selects the rest as usual.
+/// `options` and `tuning` give the section options the encoder passes
+/// (sectionEncodingOptions); `amortiseHeader` is the raw pricer's.
+inline void installOpenZLBestOfPricer(
+    subintsplit::SelectorConfig& cfg,
+    const Encoding::Options& options,
+    const subintsplit::TuningConfig& tuning,
+    bool amortiseHeader,
+    EncodedHeaderModel headerModel,
+    const ExtrapolationConfig& extrapolation = {}) {
+  subintsplit::SelectorConfig rawConfig;
+  installOpenZLSectionPricer(
+      rawConfig, OpenZLPricerGraph::kNimble, amortiseHeader, extrapolation);
+  auto raw = std::move(rawConfig.sectionSizePricer);
+  const Encoding::Options sectionOptions =
+      subintsplit::sectionEncodingOptions(options, tuning);
+  cfg.sectionSizePricer = {};
+  cfg.sectionChoicePricer =
+      [raw = std::move(raw), sectionOptions, headerModel, extrapolation](
+          std::span<const uint64_t> values,
+          int bitWidth,
+          size_t fullCount) -> subintsplit::SectionChoice {
+    // Counts this cell's call and times the raw price itself.
+    const double rawBits = raw(values, bitWidth, fullCount);
+    const auto start = std::chrono::steady_clock::now();
+    const auto whole = encodedSectionBytesAt(values, bitWidth, sectionOptions);
+    const double wholeBytes = static_cast<double>(whole.bytes);
+    if (extrapolation.active()) {
+      // Both options extrapolated alike; the header model does not apply.
+      const double encodedBits = extrapolatedSampleBits(
+          extrapolation,
+          values,
+          fullCount,
+          wholeBytes,
+          [&sectionOptions, bitWidth](std::span<const uint64_t> small) {
+            return static_cast<double>(
+                encodedSectionBytesAt(small, bitWidth, sectionOptions).bytes);
+          });
+      sectionPricerStats().nanos.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count()),
+          std::memory_order_relaxed);
+      if (rawBits <= encodedBits) {
+        return {
+            .sizeBits = rawBits,
+            .encoding = EncodingType::Trivial,
+            .storeRaw = true};
+      }
+      return {
+          .sizeBits = encodedBits,
+          .encoding = whole.encoding,
+          .storeRaw = false};
+    }
+    double fixedBytes = 0.0;
+    if (headerModel == EncodedHeaderModel::kAffine && values.size() >= 2) {
+      const double halfBytes = static_cast<double>(
+          encodedSectionBytesAt(
+              values.first(values.size() / 2), bitWidth, sectionOptions)
+              .bytes);
+      fixedBytes = std::clamp(
+          2.0 * halfBytes - wholeBytes,
+          0.0,
+          std::min(halfBytes, wholeBytes));
+    }
+    const double sampleRows = static_cast<double>(values.size());
+    const double streamRows =
+        static_cast<double>(std::max<size_t>(fullCount, values.size()));
+    // Scaled by streamRows / sampleRows afterwards, so the fixed part is
+    // charged once per stream.
+    const double encodedBits = 8.0 *
+        ((wholeBytes - fixedBytes) + fixedBytes * sampleRows / streamRows);
+    sectionPricerStats().nanos.fetch_add(
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count()),
+        std::memory_order_relaxed);
+    if (rawBits <= encodedBits) {
+      return {
+          .sizeBits = rawBits,
+          .encoding = EncodingType::Trivial,
+          .storeRaw = true};
+    }
+    return {
+        .sizeBits = encodedBits, .encoding = whole.encoding, .storeRaw = false};
+  };
+  cfg.sectionSizePricerName = std::string("openzl_best_of") +
+      (amortiseHeader ? "" : "_noamort") +
+      (headerModel == EncodedHeaderModel::kAffine && !extrapolation.active()
+           ? "_encaffine"
+           : "") +
+      extrapolationSuffix(extrapolation);
+}
+
+/// Prints each plan the encoder is about to write, one line per plan:
+/// "[sis-plan] frame=<0|1> <start>-<end>:raw|enc(<sample pick>)~<bytes>;...".
+/// enc(...) names the encoding selection picked on the planner sample; the
+/// encoding written is the full column's own selection (see the dump).
+/// ~<bytes> is the planner's estimate of the section's full-stream bytes
+/// (SectionPlan::sizeCostBits / 8); 0 for a replayed plan.
+inline void installPlanPrinter(subintsplit::SelectorConfig& cfg) {
+  cfg.planObserver = [](std::span<const subintsplit::SectionPlan> plan,
+                        bool rowFrame) {
+    std::string line;
+    for (const auto& section : plan) {
+      line += (line.empty() ? "" : ";") + std::to_string(section.bitStart) +
+          "-" + std::to_string(section.bitEnd) + ":" +
+          (section.storeRaw
+               ? std::string("raw")
+               : "enc(" + std::string(nimble::toString(section.encoding)) +
+                   ")") +
+          "~" +
+          std::to_string(
+              static_cast<uint64_t>(std::llround(section.sizeCostBits / 8.0)));
+    }
+    std::cout << "  [sis-plan] frame=" << (rowFrame ? 1 : 0) << " " << line
+              << "\n";
+  };
 }
 
 } // namespace facebook::nimble::mlidc

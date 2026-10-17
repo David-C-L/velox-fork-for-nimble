@@ -35,6 +35,7 @@ DECLARE_string(mlidc_auto_encodings);
 DECLARE_uint32(mlidc_selection_screen_rows);
 DECLARE_double(mlidc_selection_screen_margin);
 DECLARE_uint32(mlidc_sis_section_threads);
+DECLARE_string(mlidc_substream_openzl_graph);
 
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
@@ -320,6 +321,23 @@ inline CompressionType parseCompressionType(const std::string& name) {
   return type;
 }
 
+// --mlidc_substream_openzl_graph: whether OpenZL streams use OpenZL's
+// select_numeric graph rather than Nimble's (OpenZLCompressionParameters::
+// selectNumericGraph). Reaches every OpenZL stream the bench writes or
+// prices: BenchCompressPolicy, compressionOptionsFor, and the section pricers
+// built on them.
+inline bool openzlSelectNumericGraph() {
+  const std::string& graph = FLAGS_mlidc_substream_openzl_graph;
+  if (graph.empty() || graph == "nimble") {
+    return false;
+  }
+  NIMBLE_CHECK(
+      graph == "select_numeric",
+      "--mlidc_substream_openzl_graph must be nimble or select_numeric: {}",
+      graph);
+  return true;
+}
+
 // Builds the per-stream compression config for one chosen compressor. Unlike
 // test::Encoder's policy this never substitutes a different compressor.
 class BenchCompressPolicy : public nimble::CompressionPolicy {
@@ -332,6 +350,7 @@ class BenchCompressPolicy : public nimble::CompressionPolicy {
     // Defaults mirror CompressionOptions so a stream compressed here matches
     // one compressed through the production selection path.
     config.parameters.zstd.compressionLevel = 3;
+    config.parameters.openzl.selectNumericGraph = openzlSelectNumericGraph();
     return config;
   }
 
@@ -360,6 +379,7 @@ inline CompressionOptions compressionOptionsFor(CompressionType type) {
   options.zstdMinCompressionSize = 0;
   options.lz4MinCompressionSize = 0;
   options.openzlMinCompressionSize = 0;
+  options.openzlSelectNumericGraph = openzlSelectNumericGraph();
   return options;
 }
 
