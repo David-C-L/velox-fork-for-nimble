@@ -33,16 +33,6 @@
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/ElemType.h"
 
 DEFINE_bool(dry_run, false, "Print sweep plan and exit");
-DEFINE_int32(
-    mlidc_sis_time_planner_reps,
-    0,
-    "When positive, times choosing a split on each dataset's values, as "
-    "SubIntSplitEncoding::costPlanningSample and the DP do it (sample, cost "
-    "grid, DP), this many times each with the default cost models, the "
-    "nimble OpenZL section pricer and the best_of pricer, and prints the "
-    "median and each plan. "
-    "Covers one planned stream; the encoder plans the row-frame residuals as "
-    "well where a line frame fits. Untimed relative to the size columns.");
 
 constexpr std::string_view kDriver = "bench_compression";
 

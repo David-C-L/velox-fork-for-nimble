@@ -357,7 +357,10 @@ DEFINE_int32(
     "bench_compression only: when positive, times choosing the SubIntSplit "
     "split for each dataset this many times (after two warm-ups) under the "
     "planner and read-cost flags: sampling, costing the grid and the DP or "
-    "the budget search. Prints one planner_ms line per dataset.");
+    "the budget search. Prints one planner_ms line per dataset. On integer "
+    "datasets it also times sample, cost grid and DP with the default cost "
+    "models, the nimble OpenZL section pricer and the best_of pricer, and "
+    "prints one [planner-time] line with the median and plan for each.");
 DEFINE_bool(
     mlidc_dump_encoding,
     false,
