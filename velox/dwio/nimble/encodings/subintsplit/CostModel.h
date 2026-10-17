@@ -933,6 +933,8 @@ struct SectionCost {
   /// (Trivial) rather than by section selection. Set only by
   /// SelectorConfig::sectionChoicePricer; see SectionPlan::storeRaw.
   bool storeRaw{false};
+  /// Evaluation only; see SectionPlan::rawGraph.
+  int8_t rawGraph{-1};
 };
 
 /// One encoding a section could be given: its estimated size on the sample

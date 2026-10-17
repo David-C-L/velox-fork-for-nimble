@@ -246,6 +246,10 @@ int runBenchmark() {
       if (target == nullptr) {
         continue;
       }
+      // Context only (one encode, not a measurement loop): wall time of the
+      // arm's encode, which includes any planning and stream compression.
+      std::cout << "  [encode-time] " << enc.name << " encode_ms=" << encodeMs
+                << "\n";
       // Only --mlidc_sis_openzl_pricing makes calls; untimed context for the
       // planning cost of the OpenZL-aware split, not a measurement loop.
       if (const uint64_t calls = sectionPricerStats().calls.load()) {

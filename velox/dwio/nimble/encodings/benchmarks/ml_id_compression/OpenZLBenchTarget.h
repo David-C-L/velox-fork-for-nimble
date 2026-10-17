@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include "openzl/cpp/CCtx.hpp"
@@ -36,6 +37,8 @@
 #include "openzl/zl_version.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/BenchCommon.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/BlockCodecTarget.h"
+
+DECLARE_int32(mlidc_openzl_level);
 
 namespace facebook::nimble::mlidc {
 
@@ -53,6 +56,11 @@ size_t openzlCompressNumeric(const T* src, size_t count, std::string& out) {
   cctx.setParameter(
       openzl::CParam::FormatVersion,
       static_cast<int>(ZL_getDefaultEncodingVersion()));
+  // --mlidc_openzl_level: 0 leaves the level unset (OpenZL's default).
+  if (FLAGS_mlidc_openzl_level != 0) {
+    cctx.setParameter(
+        openzl::CParam::CompressionLevel, FLAGS_mlidc_openzl_level);
+  }
   cctx.refCompressor(compressor);
 
   openzl::Input input = openzl::Input::refNumeric(src, count);

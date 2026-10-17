@@ -83,6 +83,8 @@ DECLARE_bool(mlidc_sis_row_frame);
 DECLARE_string(mlidc_sis_openzl_pricing);
 DECLARE_bool(mlidc_sis_openzl_pricing_amortise_header);
 DECLARE_string(mlidc_sis_openzl_best_of_encoded_header);
+DECLARE_string(mlidc_sis_openzl_best_of_raw_graphs);
+DECLARE_string(mlidc_sis_whole_value_raw_fallback);
 DECLARE_string(mlidc_sis_openzl_extrapolate);
 DECLARE_int64(mlidc_sis_openzl_extrapolate_n1);
 DECLARE_string(mlidc_sis_upstream_features);

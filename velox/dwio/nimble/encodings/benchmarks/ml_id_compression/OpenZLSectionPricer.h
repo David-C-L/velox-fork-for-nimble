@@ -101,12 +101,13 @@ template <typename U>
 size_t openzlCompressedBytes(
     OpenZLPricerGraph graph,
     const U* data,
-    size_t count) {
+    size_t count,
+    std::optional<bool> selectNumeric = std::nullopt) {
   if (graph == OpenZLPricerGraph::kSelectNumeric) {
     std::string out;
     return openzlCompressNumeric<U>(data, count, out);
   }
-  BenchCompressPolicy policy{CompressionType::OpenZL};
+  BenchCompressPolicy policy{CompressionType::OpenZL, selectNumeric};
   auto result = Compression::compress(
       pricerPool(),
       std::string_view(
@@ -125,27 +126,30 @@ size_t openzlCompressedBytes(
 template <typename U>
 size_t narrowedCompressedBytes(
     OpenZLPricerGraph graph,
-    std::span<const uint64_t> values) {
+    std::span<const uint64_t> values,
+    std::optional<bool> selectNumeric) {
   std::vector<U> narrowed(values.size());
   for (size_t i = 0; i < values.size(); ++i) {
     narrowed[i] = static_cast<U>(values[i]);
   }
-  return openzlCompressedBytes<U>(graph, narrowed.data(), narrowed.size());
+  return openzlCompressedBytes<U>(
+      graph, narrowed.data(), narrowed.size(), selectNumeric);
 }
 
 inline size_t sectionCompressedBytes(
     OpenZLPricerGraph graph,
     std::span<const uint64_t> values,
-    int bitWidth) {
+    int bitWidth,
+    std::optional<bool> selectNumeric = std::nullopt) {
   switch (pricerStorageBytes(bitWidth)) {
     case 1:
-      return narrowedCompressedBytes<uint8_t>(graph, values);
+      return narrowedCompressedBytes<uint8_t>(graph, values, selectNumeric);
     case 2:
-      return narrowedCompressedBytes<uint16_t>(graph, values);
+      return narrowedCompressedBytes<uint16_t>(graph, values, selectNumeric);
     case 4:
-      return narrowedCompressedBytes<uint32_t>(graph, values);
+      return narrowedCompressedBytes<uint32_t>(graph, values, selectNumeric);
     default:
-      return narrowedCompressedBytes<uint64_t>(graph, values);
+      return narrowedCompressedBytes<uint64_t>(graph, values, selectNumeric);
   }
 }
 
@@ -312,7 +316,10 @@ inline void installOpenZLSectionPricer(
     subintsplit::SelectorConfig& cfg,
     OpenZLPricerGraph graph,
     bool amortiseHeader,
-    const ExtrapolationConfig& extrapolation = {}) {
+    const ExtrapolationConfig& extrapolation = {},
+    std::optional<bool> selectNumeric = std::nullopt) {
+  // `selectNumeric` (kNimble only) fixes the OpenZL graph of Nimble's
+  // compressor for this pricer instead of --mlidc_substream_openzl_graph.
   // A one-value frame per storage width: the header part of any frame.
   std::array<double, 4> headerBytes{};
   if (amortiseHeader) {
@@ -320,25 +327,25 @@ inline void installOpenZLSectionPricer(
     const std::array<int, 4> widths{8, 16, 32, 64};
     for (size_t i = 0; i < widths.size(); ++i) {
       headerBytes[i] = static_cast<double>(
-          sectionCompressedBytes(graph, zero, widths[i]));
+          sectionCompressedBytes(graph, zero, widths[i], selectNumeric));
     }
   }
-  cfg.sectionSizePricer = [graph, headerBytes, extrapolation](
+  cfg.sectionSizePricer = [graph, headerBytes, extrapolation, selectNumeric](
                               std::span<const uint64_t> values,
                               int bitWidth,
                               size_t fullCount) -> double {
     const auto start = std::chrono::steady_clock::now();
-    const double bytes =
-        static_cast<double>(sectionCompressedBytes(graph, values, bitWidth));
+    const double bytes = static_cast<double>(
+        sectionCompressedBytes(graph, values, bitWidth, selectNumeric));
     if (extrapolation.active()) {
       const double bits = extrapolatedSampleBits(
           extrapolation,
           values,
           fullCount,
           bytes,
-          [graph, bitWidth](std::span<const uint64_t> small) {
+          [graph, bitWidth, selectNumeric](std::span<const uint64_t> small) {
             return static_cast<double>(
-                sectionCompressedBytes(graph, small, bitWidth));
+                sectionCompressedBytes(graph, small, bitWidth, selectNumeric));
           });
       auto& stats = sectionPricerStats();
       stats.calls.fetch_add(1, std::memory_order_relaxed);
@@ -374,7 +381,8 @@ inline void installOpenZLSectionPricer(
                                   graph == OpenZLPricerGraph::kNimble
                                       ? "openzl_nimble"
                                       : "openzl_select_numeric") +
-      (amortiseHeader ? "" : "_noamort") + extrapolationSuffix(extrapolation);
+      (amortiseHeader ? "" : "_noamort") + extrapolationSuffix(extrapolation) +
+      (selectNumeric.has_value() ? (*selectNumeric ? "_gsn" : "_gng") : "");
 }
 
 /// What a section's sampled values encode to under section selection, with
@@ -473,21 +481,55 @@ inline void installOpenZLBestOfPricer(
     const subintsplit::TuningConfig& tuning,
     bool amortiseHeader,
     EncodedHeaderModel headerModel,
-    const ExtrapolationConfig& extrapolation = {}) {
+    const ExtrapolationConfig& extrapolation = {},
+    bool rawBothGraphs = false) {
+  // rawBothGraphs (--mlidc_sis_openzl_best_of_raw_graphs=both): the raw
+  // option is priced under Nimble's OpenZL graph and under select_numeric,
+  // each through Nimble's compressor, and the cheaper is kept with its graph
+  // (SectionChoice::rawGraph), which the encoder then stores it with.
   subintsplit::SelectorConfig rawConfig;
   installOpenZLSectionPricer(
-      rawConfig, OpenZLPricerGraph::kNimble, amortiseHeader, extrapolation);
-  auto raw = std::move(rawConfig.sectionSizePricer);
+      rawConfig,
+      OpenZLPricerGraph::kNimble,
+      amortiseHeader,
+      extrapolation,
+      rawBothGraphs ? std::optional<bool>(false) : std::nullopt);
+  auto rawNimble = std::move(rawConfig.sectionSizePricer);
+  std::function<double(std::span<const uint64_t>, int, size_t)> rawSelect;
+  if (rawBothGraphs) {
+    subintsplit::SelectorConfig selectConfig;
+    installOpenZLSectionPricer(
+        selectConfig,
+        OpenZLPricerGraph::kNimble,
+        amortiseHeader,
+        extrapolation,
+        std::optional<bool>(true));
+    rawSelect = std::move(selectConfig.sectionSizePricer);
+  }
   const Encoding::Options sectionOptions =
       subintsplit::sectionEncodingOptions(options, tuning);
   cfg.sectionSizePricer = {};
-  cfg.sectionChoicePricer =
-      [raw = std::move(raw), sectionOptions, headerModel, extrapolation](
-          std::span<const uint64_t> values,
-          int bitWidth,
-          size_t fullCount) -> subintsplit::SectionChoice {
+  cfg.sectionChoicePricer = [rawNimble = std::move(rawNimble),
+                             rawSelect = std::move(rawSelect),
+                             sectionOptions,
+                             headerModel,
+                             extrapolation](
+                                std::span<const uint64_t> values,
+                                int bitWidth,
+                                size_t fullCount)
+      -> subintsplit::SectionChoice {
     // Counts this cell's call and times the raw price itself.
-    const double rawBits = raw(values, bitWidth, fullCount);
+    double rawBits = rawNimble(values, bitWidth, fullCount);
+    int8_t rawGraph = -1;
+    if (rawSelect) {
+      // Ties go to Nimble's graph.
+      const double selectBits = rawSelect(values, bitWidth, fullCount);
+      rawGraph = 0;
+      if (selectBits < rawBits) {
+        rawBits = selectBits;
+        rawGraph = 1;
+      }
+    }
     const auto start = std::chrono::steady_clock::now();
     const auto whole = encodedSectionBytesAt(values, bitWidth, sectionOptions);
     const double wholeBytes = static_cast<double>(whole.bytes);
@@ -512,7 +554,8 @@ inline void installOpenZLBestOfPricer(
         return {
             .sizeBits = rawBits,
             .encoding = EncodingType::Trivial,
-            .storeRaw = true};
+            .storeRaw = true,
+            .rawGraph = rawGraph};
       }
       return {
           .sizeBits = encodedBits,
@@ -547,7 +590,8 @@ inline void installOpenZLBestOfPricer(
       return {
           .sizeBits = rawBits,
           .encoding = EncodingType::Trivial,
-          .storeRaw = true};
+          .storeRaw = true,
+          .rawGraph = rawGraph};
     }
     return {
         .sizeBits = encodedBits, .encoding = whole.encoding, .storeRaw = false};
@@ -557,7 +601,16 @@ inline void installOpenZLBestOfPricer(
       (headerModel == EncodedHeaderModel::kAffine && !extrapolation.active()
            ? "_encaffine"
            : "") +
-      extrapolationSuffix(extrapolation);
+      extrapolationSuffix(extrapolation) + (rawBothGraphs ? "_rawboth" : "");
+}
+
+/// Parses --mlidc_sis_openzl_best_of_raw_graphs: true for both.
+inline bool parseBestOfRawBothGraphs(const std::string& name) {
+  NIMBLE_CHECK(
+      name == "nimble" || name == "both",
+      "--mlidc_sis_openzl_best_of_raw_graphs must be nimble or both: {}",
+      name);
+  return name == "both";
 }
 
 /// Prints each plan the encoder is about to write, one line per plan:
@@ -574,7 +627,10 @@ inline void installPlanPrinter(subintsplit::SelectorConfig& cfg) {
       line += (line.empty() ? "" : ";") + std::to_string(section.bitStart) +
           "-" + std::to_string(section.bitEnd) + ":" +
           (section.storeRaw
-               ? std::string("raw")
+               ? std::string("raw") +
+                   (section.rawGraph < 0
+                        ? ""
+                        : (section.rawGraph == 1 ? "(sn)" : "(ng)"))
                : "enc(" + std::string(nimble::toString(section.encoding)) +
                    ")") +
           "~" +

@@ -429,6 +429,9 @@ class SubIntSplitEncoding
     std::optional<uint64_t> fixedBitWidthEstimate_;
     std::optional<std::string_view> fixedBitWidthEncoded_;
     std::optional<std::string_view> replayingEncoded_;
+    // Evaluation only: the whole value stored raw under each OpenZL graph
+    // (subIntSplit::Options::wholeValueRawGraphs).
+    std::array<std::optional<std::string_view>, 2> rawEncoded_;
     uint64_t decidedAbove_{0};
   };
   // Predictor the encoder subtracted before planning, inactive when it did
@@ -1409,6 +1412,32 @@ std::string_view SubIntSplitEncoding<T>::encode(
     Buffer& buffer,
     const Encoding::Options& options,
     const subintsplit::TuningConfig& tuning) {
+  // Evaluation only (subIntSplit::Options::wholeValueRawGraphs): with a row
+  // frame to fit, the floor of a framed stream only sees the residuals, so
+  // the stream is also encoded without the frame, where the floor offers the
+  // whole values raw, and the smaller is kept. A replayed plan is left alone.
+  if (options.subIntSplit.wholeValueRawGraphs != 0 && tuning.rowFrame &&
+      !options.subIntSplitDeltaPreTransform && values.size() >= 2) {
+    const auto modeConfig =
+        selection.getConfig(std::string(subintsplit::kSplitModeConfigKey));
+    const bool preserve = modeConfig.has_value() &&
+        *modeConfig == subintsplit::kSplitModePreserve;
+    const auto lineFrame = subintsplit::fitRowFrame<physicalType>(values);
+    const bool framable = lineFrame.active() ||
+        subintsplit::fitStepFrame<physicalType>(values).active();
+    if (!preserve && framable) {
+      Buffer scratch{buffer.getMemoryPool()};
+      const auto framed =
+          encodeValues(selection, values, scratch, options, tuning);
+      const auto unframed =
+          encodeResiduals(selection, values, scratch, options, tuning);
+      const std::string_view smaller =
+          framed.size() <= unframed.size() ? framed : unframed;
+      char* reserved = buffer.reserve(smaller.size());
+      std::memcpy(reserved, smaller.data(), smaller.size());
+      return {reserved, smaller.size()};
+    }
+  }
   if (!options.subIntSplitDeltaPreTransform || values.size() < 2) {
     return encodeValues(selection, values, buffer, options, tuning);
   }
@@ -2151,6 +2180,10 @@ std::string_view SubIntSplitEncoding<T>::encodeResiduals(
     if (segments[s].storeRaw) {
       rawOptions.emplace(sharedOptions);
       rawOptions->subIntSplit.storeSectionRaw = true;
+      if (segments[s].rawGraph >= 0) {
+        rawOptions->subIntSplit.storeSectionRawSelectNumeric =
+            segments[s].rawGraph == 1;
+      }
     }
     const Encoding::Options& targetOptions =
         rawOptions.has_value() ? *rawOptions : sharedOptions;
@@ -3055,6 +3088,35 @@ std::optional<std::string_view> SubIntSplitEncoding<T>::WholeValueFloor::under(
         std::max<uint64_t>(decidedAbove_, fixedBitWidthEncoded_->size() + 1);
     if (fixedBitWidthEncoded_->size() < budget) {
       floor = fixedBitWidthEncoded_;
+      budget = fixedBitWidthEncoded_->size();
+    }
+  }
+
+  // Evaluation only: the whole value stored raw (Trivial) with its stream
+  // compressed under each OpenZL graph wholeValueRawGraphs names. Encoded
+  // whatever the bound, so admitted at every bound.
+  for (size_t graph = 0; graph < rawEncoded_.size(); ++graph) {
+    if ((sectionOptions_.subIntSplit.wholeValueRawGraphs & (1u << graph)) ==
+        0) {
+      continue;
+    }
+    if (!rawEncoded_[graph].has_value()) {
+      Encoding::Options rawOptions = sectionOptions_;
+      rawOptions.subIntSplit.storeSectionRaw = true;
+      rawOptions.subIntSplit.storeSectionRawSelectNumeric = graph == 1;
+      rawEncoded_[graph] = EncodingFactory::encode<physicalType>(
+          sectionPolicy_->narrowed([](EncodingType candidate) {
+            return candidate == EncodingType::Trivial;
+          }),
+          values_,
+          sectionBuffer_,
+          rawOptions);
+    }
+    decidedAbove_ =
+        std::max<uint64_t>(decidedAbove_, rawEncoded_[graph]->size() + 1);
+    if (rawEncoded_[graph]->size() < budget) {
+      floor = rawEncoded_[graph];
+      budget = rawEncoded_[graph]->size();
     }
   }
   return floor;
