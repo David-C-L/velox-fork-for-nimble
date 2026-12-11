@@ -16,7 +16,10 @@
 
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -30,6 +33,7 @@
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/ElemType.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/GatherTraceGen.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/MeasureLoop.h"
+#include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/StorageBacking.h"
 
 DEFINE_int32(selectivity_steps, 8, "Steps in the selectivity axis");
 DEFINE_int32(run_length_steps, 6, "Steps in the run-length axis");
@@ -52,8 +56,46 @@ DEFINE_string(
     "Explicit run-length ladder, comma separated. Empty keeps the log axis "
     "built from --run_length_steps.");
 
+DEFINE_string(
+    mlidc_storage_dir,
+    "",
+    "Directory on local storage to serve each target's encoded payload from "
+    "(StorageBacking.h). Empty, the default, reads from memory. When set, "
+    "every cell is measured cold from the device instead of hot: the payload "
+    "is written to a file there and mapped over its own addresses, and each "
+    "timed gather starts with the file's page cache dropped. The target's "
+    "open state (view indexes, streams a view decodes on open) stays in "
+    "memory, as a reader keeps an open column.");
+DEFINE_string(
+    mlidc_storage_io_bytes,
+    "4096,65536,1048576",
+    "With --mlidc_storage_dir, the I/O sizes of the planned-read rows: the "
+    "pages a gather touches (found by one untimed cold gather) are read ahead "
+    "in aligned blocks of this many bytes before the gather runs. The "
+    "fault-driven rows (one page per fault, and the device's read-ahead "
+    "window) are always measured.");
+DEFINE_int32(
+    mlidc_storage_iters,
+    3,
+    "With --mlidc_storage_dir, cold timed gathers per row; the median is "
+    "reported.");
+
 namespace facebook::nimble::mlidc {
 namespace {
+
+// Comma-separated unsigned integers, e.g. --mlidc_storage_io_bytes.
+std::vector<uint64_t> parseIntegerList(const std::string& text) {
+  std::vector<uint64_t> values;
+  size_t start{0};
+  while (start < text.size()) {
+    const size_t end = std::min(text.find(',', start), text.size());
+    if (end > start) {
+      values.push_back(std::stoull(text.substr(start, end - start)));
+    }
+    start = end + 1;
+  }
+  return values;
+}
 
 std::vector<nimble::RowRange> toRanges(const GatherTrace& t) {
   std::vector<nimble::RowRange> ranges;
@@ -185,7 +227,12 @@ int runBenchmark() {
       "time_min_ns",
       "gather_Meps",
       "skipped",
-      "validated"};
+      "validated",
+      "storage_mode",
+      "io_bytes",
+      "storage_read_bytes",
+      "footprint_bytes",
+      "file_bytes"};
   appendAccessColumns(csvColumns);
   std::string csvPath = FLAGS_mlidc_output_csv.empty()
       ? "bench_decode_gather.csv"
@@ -242,6 +289,25 @@ int runBenchmark() {
       const auto build = measureAccessStructureBuild<Elem>(
           encSpec, cell.controller, cell.targets, *target);
 
+      // Payload served from local storage: written once per target, after the
+      // open state is built, so only payload reads reach the device.
+      std::optional<StorageBacking> backing;
+      if (!FLAGS_mlidc_storage_dir.empty()) {
+        const auto buffers = target->internalBuffers();
+        if (!buffers.empty()) {
+          std::string file = FLAGS_mlidc_storage_dir + "/" + ds.name + "__" +
+              enc.name + ".bin";
+          std::replace(file.begin() + FLAGS_mlidc_storage_dir.size() + 1,
+                       file.end(), '/', '_');
+          backing = StorageBacking::back(buffers[0], file, /*minPages=*/2);
+        }
+        if (!backing.has_value()) {
+          std::cerr << "  [storage] " << enc.name
+                    << ": payload under two pages, skipped\n";
+          continue;
+        }
+      }
+
       for (double sigma : selectivityAxis) {
         for (size_t rl : runLengthAxis) {
           GatherAccessParams p{
@@ -274,6 +340,101 @@ int runBenchmark() {
               })) {
             writeValidationFailureRow<Elem>(
                 csv, kDriver, ds.name, enc, setCellColumns);
+            continue;
+          }
+
+          if (backing.has_value()) {
+            const auto gatherOnce = [&] {
+              target->skipThenMaterialize(ranges, sink.data());
+            };
+            // The pages this gather touches, from one cold untimed gather
+            // that reads one page per fault.
+            backing->advise(MADV_RANDOM);
+            backing->evict();
+            gatherOnce();
+            const auto footprint = backing->residentPages();
+            const size_t footprintBytes = backing->pageSize() *
+                static_cast<size_t>(
+                    std::count(footprint.begin(), footprint.end(), true));
+            struct StorageMode {
+              std::string name;
+              int advice;
+              size_t ioBytes;
+            };
+            std::vector<StorageMode> modes{
+                {"fault-page", MADV_RANDOM, backing->pageSize()},
+                {"fault-readahead", MADV_NORMAL, 0},
+            };
+            for (const auto ioBytes : parseIntegerList(
+                     FLAGS_mlidc_storage_io_bytes)) {
+              modes.push_back(
+                  {"planned-" + std::to_string(ioBytes),
+                   MADV_RANDOM,
+                   static_cast<size_t>(ioBytes)});
+            }
+            for (const auto& mode : modes) {
+              backing->advise(mode.advice);
+              std::vector<int64_t> times;
+              std::vector<int64_t> readBytes;
+              for (int i = 0; i < FLAGS_mlidc_storage_iters; ++i) {
+                backing->evict();
+                poisonOutput<Elem>(
+                    std::span<Elem>(sink.data(), trace.selectedRows));
+                const uint64_t before = StorageBacking::processReadBytes();
+                const auto t0 = std::chrono::steady_clock::now();
+                if (mode.name.rfind("planned-", 0) == 0) {
+                  backing->prefetch(footprint, mode.ioBytes);
+                }
+                gatherOnce();
+                const auto t1 = std::chrono::steady_clock::now();
+                readBytes.push_back(static_cast<int64_t>(
+                    StorageBacking::processReadBytes() - before));
+                times.push_back(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        t1 - t0)
+                        .count());
+              }
+              if (ledger.enabled() &&
+                  !ledger.check(
+                      enc.name, ds.name, cellName + " " + mode.name, [&] {
+                        return checkGatherOutput<Elem>(
+                            std::span<const Elem>(
+                                sink.data(), trace.selectedRows),
+                            reference.values(),
+                            ranges);
+                      })) {
+                writeValidationFailureRow<Elem>(
+                    csv, kDriver, ds.name, enc, setCellColumns);
+                continue;
+              }
+              const auto timing = summarize(times);
+              const auto reads = summarize(readBytes);
+              csv.beginRow();
+              setIdentityColumns<Elem>(csv, kDriver, ds.name, enc);
+              csv.set("N", static_cast<int64_t>(n));
+              csv.set("seed", static_cast<int64_t>(seed));
+              csv.set("cache_state", std::string("storage"));
+              setPayloadColumns(csv, payloadBytes, context.rawBytes());
+              setCellColumns();
+              csv.set("iterations", static_cast<int64_t>(times.size()));
+              csv.set("time_ns", timing.median_ns);
+              csv.set("time_min_ns", timing.min_ns);
+              csv.set("time_p90_ns", timing.p90_ns);
+              csv.set(
+                  "gather_Meps",
+                  timing.median_ns > 0
+                      ? static_cast<double>(trace.selectedRows) /
+                          static_cast<double>(timing.median_ns) * 1e3
+                      : 0.0);
+              csv.set("storage_mode", mode.name);
+              csv.set("io_bytes", static_cast<int64_t>(mode.ioBytes));
+              csv.set("storage_read_bytes", reads.median_ns);
+              csv.set("footprint_bytes", static_cast<int64_t>(footprintBytes));
+              csv.set("file_bytes", static_cast<int64_t>(backing->length()));
+              csv.set("skipped", int64_t{0});
+              csv.set("validated", ledger.enabled() ? int64_t{1} : int64_t{0});
+              csv.endRow();
+            }
             continue;
           }
 
