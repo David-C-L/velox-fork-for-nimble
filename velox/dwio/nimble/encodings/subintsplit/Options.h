@@ -64,13 +64,20 @@ enum class SectionCandidates : uint8_t {
   /// as under kAddressableStrict, since it prices a section's own encoding
   /// only.
   kAddressableTopLevel = 3,
+  /// kAddressableTopLevel with DeltaBlock admitted for sections, in the
+  /// planner and in section selection. A DeltaBlock read starts at the base
+  /// of its row's block and sums at most Encoding::Options::deltaBlockSize
+  /// deltas, so its work per read start is bounded by the block size and
+  /// does not grow with the row's position. Evaluation setting.
+  kAddressableBlockDelta = 4,
 };
 
 /// Whether `setting` holds some of a section's streams to
 /// isAddressableSectionEncoding.
 inline bool isAddressableSetting(SectionCandidates setting) {
   return setting == SectionCandidates::kAddressableStrict ||
-      setting == SectionCandidates::kAddressableTopLevel;
+      setting == SectionCandidates::kAddressableTopLevel ||
+      setting == SectionCandidates::kAddressableBlockDelta;
 }
 
 /// Whether the addressable settings admit `type` for a stream they hold:
@@ -95,6 +102,18 @@ inline bool isAddressableSectionEncoding(EncodingType type) {
     default:
       return true;
   }
+}
+
+/// isAddressableSectionEncoding under `setting`: kAddressableBlockDelta also
+/// admits DeltaBlock, whose prefix sum is bounded by its block size.
+inline bool isAddressableSectionEncoding(
+    EncodingType type,
+    SectionCandidates setting) {
+  if (setting == SectionCandidates::kAddressableBlockDelta &&
+      type == EncodingType::DeltaBlock) {
+    return true;
+  }
+  return isAddressableSectionEncoding(type);
 }
 
 /// Whether the child stream `child` of a `parent` stream is read per row of

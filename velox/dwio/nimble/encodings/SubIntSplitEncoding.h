@@ -1665,6 +1665,7 @@ subintsplit::SelectorConfig SubIntSplitEncoding<T>::plannerSelectorConfig(
     // own encoding, which the planner does not price.
     case subintsplit::SectionCandidates::kAddressableStrict:
     case subintsplit::SectionCandidates::kAddressableTopLevel:
+    case subintsplit::SectionCandidates::kAddressableBlockDelta:
       for (const auto type :
            {EncodingType::Trivial,
             EncodingType::FixedBitWidth,
@@ -1681,12 +1682,14 @@ subintsplit::SelectorConfig SubIntSplitEncoding<T>::plannerSelectorConfig(
             EncodingType::FrequencyPartition,
             EncodingType::Huffman,
             EncodingType::DeltaBlock}) {
-        if (!subintsplit::isAddressableSectionEncoding(type)) {
+        if (!subintsplit::isAddressableSectionEncoding(
+                type, tuning.sectionCandidates)) {
           selectorConfig.excludedEncodings.insert(type);
         }
       }
       selectorConfig.allowHuffman = false;
-      selectorConfig.allowDeltaBlock = false;
+      selectorConfig.allowDeltaBlock = tuning.sectionCandidates ==
+          subintsplit::SectionCandidates::kAddressableBlockDelta;
       break;
     case subintsplit::SectionCandidates::kUnrestricted:
       selectorConfig.allowHuffman = true;

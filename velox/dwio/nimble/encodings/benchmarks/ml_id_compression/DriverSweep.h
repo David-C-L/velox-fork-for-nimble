@@ -282,10 +282,13 @@ inline subintsplit::SectionCandidates sectionCandidatesFlag() {
   if (name == "addressable_strict") {
     return subintsplit::SectionCandidates::kAddressableStrict;
   }
+  if (name == "addressable_blockdelta") {
+    return subintsplit::SectionCandidates::kAddressableBlockDelta;
+  }
   NIMBLE_CHECK(
       name == "unrestricted",
       "--mlidc_sis_section_candidates must be default, addressable, "
-      "addressable_strict or unrestricted: {}",
+      "addressable_strict, addressable_blockdelta or unrestricted: {}",
       name);
   return subintsplit::SectionCandidates::kUnrestricted;
 }

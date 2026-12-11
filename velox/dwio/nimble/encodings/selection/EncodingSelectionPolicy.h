@@ -229,10 +229,24 @@ void applySectionCandidates(
           std::remove_if(
               candidates.begin(),
               candidates.end(),
-              [](const auto& entry) {
-                return !subintsplit::isAddressableSectionEncoding(entry.first);
+              [setting](const auto& entry) {
+                return !subintsplit::isAddressableSectionEncoding(
+                    entry.first, setting);
               }),
           candidates.end());
+    }
+    // The list withholds DeltaBlock from sections (nestedEncodingReadFactors);
+    // this setting offers it, at the delta family's factor.
+    using physicalType = typename TypeTraits<T>::physicalType;
+    if constexpr (
+        isIntegralType<physicalType>() && !isBoolType<physicalType>()) {
+      if (setting == subintsplit::SectionCandidates::kAddressableBlockDelta &&
+          std::none_of(
+              candidates.begin(), candidates.end(), [](const auto& entry) {
+                return entry.first == EncodingType::DeltaBlock;
+              })) {
+        candidates.emplace_back(EncodingType::DeltaBlock, 0.85f);
+      }
     }
     return;
   }
