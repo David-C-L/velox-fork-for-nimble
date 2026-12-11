@@ -167,32 +167,23 @@ inline bool bitFlipGradientGate(
 
 namespace detail {
 
-// Whether `probability`'s gradient has a step that clears both the adaptive
-// threshold (mean + multiplier * stddev of the gradients below `width`) and
-// the noise floor of `numSamples` samples. Only positions 1 to width - 1 are
-// tested: the step at the top of the sampled width is the column's leading
-// constant bits, which FixedBitWidth already removes without a split.
+// Whether `probability`'s gradient has a step that clears the noise floor of
+// `numSamples` samples. Only positions 1 to width - 1 are tested: the step at
+// the top of the sampled width is the column's leading constant bits, which
+// FixedBitWidth already removes without a split. No adaptive threshold
+// (mean + multiplier * stddev of the gradients) is applied: below six
+// tested positions no gradient can exceed mean + 2 stddev, which rejected
+// every narrow column, and the noise floor already rejects a profile that
+// is flat up to sampling error.
 inline bool hasNoiseAwareStep(
     const std::array<double, kMaxBitWidth>& probability,
     const std::array<double, kMaxBitWidth>& gradient,
     int width,
     size_t numSamples,
     const TopLevelPolicyConfig& config) {
-  if (width < 3 || numSamples == 0) {
+  if (width < 2 || numSamples == 0) {
     return false;
   }
-  const int count = width - 1;
-  double sum{0.0};
-  for (int b = 1; b < width; ++b) {
-    sum += gradient[b];
-  }
-  const double mean = sum / count;
-  double sqDiffSum{0.0};
-  for (int b = 1; b < width; ++b) {
-    sqDiffSum += (gradient[b] - mean) * (gradient[b] - mean);
-  }
-  const double threshold =
-      mean + config.gradientStdDevMultiplier * std::sqrt(sqDiffSum / count);
   const double samples = static_cast<double>(numSamples);
   for (int b = 1; b < width; ++b) {
     const double variance =
@@ -201,8 +192,7 @@ inline bool hasNoiseAwareStep(
         samples;
     const double floor = config.noiseFloorStdErrors *
         (std::sqrt(variance) + 1.0 / samples);
-    if (gradient[b] > threshold && gradient[b] >= floor &&
-        gradient[b] >= config.minGradientMagnitude) {
+    if (gradient[b] >= floor && gradient[b] >= config.minGradientMagnitude) {
       return true;
     }
   }
