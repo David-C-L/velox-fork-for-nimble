@@ -68,6 +68,16 @@ struct TopLevelPolicyConfig {
   // size estimate, so the threshold is set loose; this guard exists mainly
   // for the ablation that justifies preferring kBitFlip over kBitFlipEntropy.
   double maxActiveFlipEntropy{0.99};
+
+  // The two-profile gate admits a step only where it exceeds this many
+  // standard errors of a gradient between two sampled proportions,
+  // sqrt((p(b)(1 - p(b)) + p(b - 1)(1 - p(b - 1))) / n) + 1 / n. A gate tests
+  // up to 126 gradients (two profiles of 63), and at four standard errors
+  // the chance that one of them clears the floor by sampling noise alone is
+  // below 1%, so a random column is rejected however many pairs are
+  // sampled. The 1 / n term keeps a single count from passing as a step
+  // next to a constant bit.
+  double noiseFloorStdErrors{4.0};
 };
 
 /// Returns the mean binary entropy, in bits, of the flip probabilities of
@@ -155,6 +165,77 @@ inline bool bitFlipGradientGate(
   return maxGradient >= config.minGradientMagnitude;
 }
 
+namespace detail {
+
+// Whether `probability`'s gradient has a step that clears both the adaptive
+// threshold (mean + multiplier * stddev of the gradients below `width`) and
+// the noise floor of `numSamples` samples. Only positions 1 to width - 1 are
+// tested: the step at the top of the sampled width is the column's leading
+// constant bits, which FixedBitWidth already removes without a split.
+inline bool hasNoiseAwareStep(
+    const std::array<double, kMaxBitWidth>& probability,
+    const std::array<double, kMaxBitWidth>& gradient,
+    int width,
+    size_t numSamples,
+    const TopLevelPolicyConfig& config) {
+  if (width < 3 || numSamples == 0) {
+    return false;
+  }
+  const int count = width - 1;
+  double sum{0.0};
+  for (int b = 1; b < width; ++b) {
+    sum += gradient[b];
+  }
+  const double mean = sum / count;
+  double sqDiffSum{0.0};
+  for (int b = 1; b < width; ++b) {
+    sqDiffSum += (gradient[b] - mean) * (gradient[b] - mean);
+  }
+  const double threshold =
+      mean + config.gradientStdDevMultiplier * std::sqrt(sqDiffSum / count);
+  const double samples = static_cast<double>(numSamples);
+  for (int b = 1; b < width; ++b) {
+    const double variance =
+        (probability[b] * (1.0 - probability[b]) +
+         probability[b - 1] * (1.0 - probability[b - 1])) /
+        samples;
+    const double floor = config.noiseFloorStdErrors *
+        (std::sqrt(variance) + 1.0 / samples);
+    if (gradient[b] > threshold && gradient[b] >= floor &&
+        gradient[b] >= config.minGradientMagnitude) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace detail
+
+/// Predicts whether `profile` is worth costing SubIntSplit against its
+/// rivals from two profiles: a step in the flip profile (fields that change
+/// at different rates between rows) or in the within-value profile (fields
+/// whose bits are related inside a value, such as a high half that is all
+/// zeros or all ones). Each step must clear a floor scaled to the profile's
+/// sampling error, so a uniformly random column is rejected. Structure that
+/// appears only in the joint distribution of non-adjacent bits is visible to
+/// neither profile.
+inline bool bitFlipTwoProfileGate(
+    const BitFlipProfile& profile,
+    const TopLevelPolicyConfig& config) {
+  return detail::hasNoiseAwareStep(
+             profile.flipProbability,
+             profile.gradient,
+             profile.sampledWidth,
+             profile.numPairs,
+             config) ||
+      detail::hasNoiseAwareStep(
+             profile.withinValueProbability,
+             profile.withinValueGradient,
+             profile.sampledWidth,
+             profile.numWithinValues,
+             config);
+}
+
 /// Returns which bit-flip work `admission` needs done over the whole stream.
 /// Only the entropy guard reads BitFlipProfile::varyingBits, and filling it
 /// reads every value; the gradient gate reads the sampled pairs alone, so
@@ -174,7 +255,12 @@ BitFlipProfile bitFlipAdmissionProfile(
     SubIntSplitAdmission admission,
     size_t maxPairs) {
   return computeBitFlipProfile<T>(
-      values, maxPairs, bitFlipVaryingBitsFor(admission));
+      values,
+      maxPairs,
+      bitFlipVaryingBitsFor(admission),
+      admission == SubIntSplitAdmission::kBitFlipTwoProfile
+          ? BitFlipWithinValue::kCount
+          : BitFlipWithinValue::kSkip);
 }
 
 /// Returns whether `admission` admits SubIntSplit for a stream with
@@ -191,6 +277,8 @@ inline bool bitFlipAdmits(
     case SubIntSplitAdmission::kBitFlipEntropy:
       return bitFlipGradientGate(profile, config) &&
           activeBitFlipEntropy(profile) <= config.maxActiveFlipEntropy;
+    case SubIntSplitAdmission::kBitFlipTwoProfile:
+      return bitFlipTwoProfileGate(profile, config);
   }
   return false;
 }

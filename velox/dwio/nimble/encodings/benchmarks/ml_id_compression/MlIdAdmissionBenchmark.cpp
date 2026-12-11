@@ -233,6 +233,8 @@ int runBenchmark() {
       "gradient_boundaries",
       "max_gradient",
       "gradient_floor",
+      "within_max_gradient",
+      "sampled_width",
       "bit_by_bit_profile_ns",
       "skipped",
       "validated"};
@@ -400,6 +402,10 @@ int runBenchmark() {
         {"estimate", SubIntSplitAdmission::kEstimate, false, false},
         {"estimate_screened", SubIntSplitAdmission::kEstimate, false, true},
         {"bitflip", SubIntSplitAdmission::kBitFlip, false, false},
+        {"bitflip_two_profile",
+         SubIntSplitAdmission::kBitFlipTwoProfile,
+         false,
+         false},
         {"bitflip_entropy",
          SubIntSplitAdmission::kBitFlipEntropy,
          false,
@@ -476,6 +482,12 @@ int runBenchmark() {
                 profile.gradient.begin(),
                 profile.gradient.begin() + profile.numBits));
         csv.set("gradient_floor", admissionConfig.minGradientMagnitude);
+        csv.set(
+            "within_max_gradient",
+            *std::max_element(
+                profile.withinValueGradient.begin(),
+                profile.withinValueGradient.begin() + profile.numBits));
+        csv.set("sampled_width", static_cast<int64_t>(profile.sampledWidth));
         csv.set("skipped", int64_t{0});
         csv.endRow();
       }

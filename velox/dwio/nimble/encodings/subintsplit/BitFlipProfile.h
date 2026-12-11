@@ -49,6 +49,25 @@ struct BitFlipProfile {
   int numBits{0};
   uint64_t varyingBits{0};
   size_t numPairs{0};
+  /// `withinValueProbability[i]` is P(bit i differs from bit i + 1 of the
+  /// same sampled value), counted over the first value of each sampled pair
+  /// with the same bit-sliced counters. It sees structure the flip profile
+  /// cannot: a field whose bits are equal to each other within a value but
+  /// change between rows as often as random bits do. Filled only when the
+  /// caller asks for it (BitFlipWithinValue::kCount); `numWithinValues` is 0
+  /// otherwise.
+  std::array<double, kMaxBitWidth> withinValueProbability{};
+  std::array<double, kMaxBitWidth> withinValueGradient{};
+  size_t numWithinValues{0};
+  /// One past the highest bit that differs between any two adjacent sampled
+  /// values; bits at and above it are constant in the sample.
+  int sampledWidth{0};
+};
+
+/// Whether computeBitFlipProfile also counts the within-value profile.
+enum class BitFlipWithinValue {
+  kSkip,
+  kCount,
 };
 
 /// Whether `BitFlipProfile::varyingBits` is worth what it costs to fill: a
@@ -199,7 +218,8 @@ template <typename T>
 BitFlipProfile computeBitFlipProfile(
     std::span<const T> values,
     size_t maxPairs,
-    BitFlipVaryingBits varyingBits) {
+    BitFlipVaryingBits varyingBits,
+    BitFlipWithinValue withinValue = BitFlipWithinValue::kSkip) {
   using UnsignedT = std::make_unsigned_t<T>;
   constexpr int kBits = std::numeric_limits<UnsignedT>::digits;
   static_assert(kBits <= kMaxBitWidth);
@@ -223,21 +243,53 @@ BitFlipProfile computeBitFlipProfile(
   // over contiguous words whatever stride the pairs were taken at.
   constexpr size_t kChunkWords = 256;
   std::array<uint64_t, kChunkWords> flipWords{};
+  std::array<uint64_t, kChunkWords> withinWords{};
   std::array<uint64_t, kMaxBitWidth> flipCounts{};
+  std::array<uint64_t, kMaxBitWidth> withinCounts{};
+  const bool countWithin = withinValue == BitFlipWithinValue::kCount;
+  uint64_t anyFlip{0};
   size_t pairCount = 0;
   size_t chunkSize = 0;
   for (size_t i = 0; i < totalPairs; i += stride) {
-    flipWords[chunkSize++] = static_cast<uint64_t>(static_cast<UnsignedT>(
-        static_cast<UnsignedT>(values[i]) ^
-        static_cast<UnsignedT>(values[i + 1])));
+    const auto value = static_cast<UnsignedT>(values[i]);
+    flipWords[chunkSize] = static_cast<uint64_t>(static_cast<UnsignedT>(
+        value ^ static_cast<UnsignedT>(values[i + 1])));
+    anyFlip |= flipWords[chunkSize];
+    if (countWithin) {
+      // Bit b is set when bits b and b + 1 of the value differ; the top bit
+      // compares against an implicit zero.
+      withinWords[chunkSize] = static_cast<uint64_t>(
+          static_cast<UnsignedT>(value ^ static_cast<UnsignedT>(value >> 1)));
+    }
+    ++chunkSize;
     ++pairCount;
     if (chunkSize == kChunkWords) {
       detail::accumulateFlipCounts({flipWords.data(), chunkSize}, flipCounts);
+      if (countWithin) {
+        detail::accumulateFlipCounts(
+            {withinWords.data(), chunkSize}, withinCounts);
+      }
       chunkSize = 0;
     }
   }
   detail::accumulateFlipCounts({flipWords.data(), chunkSize}, flipCounts);
+  if (countWithin) {
+    detail::accumulateFlipCounts({withinWords.data(), chunkSize}, withinCounts);
+  }
   profile.numPairs = pairCount;
+  profile.sampledWidth = anyFlip == 0 ? 0 : 64 - std::countl_zero(anyFlip);
+  if (countWithin) {
+    profile.numWithinValues = pairCount;
+    for (int b = 0; b < kBits; ++b) {
+      profile.withinValueProbability[b] =
+          static_cast<double>(withinCounts[b]) / static_cast<double>(pairCount);
+    }
+    for (int b = 1; b < kBits; ++b) {
+      profile.withinValueGradient[b] = std::abs(
+          profile.withinValueProbability[b] -
+          profile.withinValueProbability[b - 1]);
+    }
+  }
 
   double sum = 0.0;
   for (int b = 0; b < kBits; ++b) {

@@ -106,7 +106,8 @@ DEFINE_int32(
     0,
     "subintsplit::Options::admission: how selection decides whether "
     "SubIntSplit competes. 0 the size estimate, 1 the bit-flip profile's "
-    "gradient guard, 2 the gradient guard plus the entropy guard.");
+    "gradient guard, 2 the gradient guard plus the entropy guard, 3 the "
+    "two-profile gate with the noise-aware floor.");
 DEFINE_bool(
     mlidc_sis_admission_forces,
     false,

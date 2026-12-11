@@ -234,6 +234,69 @@ TEST(SubIntSplitTopLevelPolicyTest, gradientGateProfileSkipsVaryingBits) {
   EXPECT_EQ(entropyProfile.varyingBits, withVaryingBits.varyingBits);
 }
 
+TEST(SubIntSplitTopLevelPolicyTest, twoProfileGateSeesWithinValueField) {
+  // High 32 bits all zeros or all ones at random per row, low 32 bits
+  // uniform: every bit flips between rows with probability 1/2, so the flip
+  // profile is flat, but bits 32 to 63 are equal within each value.
+  std::mt19937_64 rng(kSeed);
+  std::vector<uint64_t> values(524'288);
+  for (auto& value : values) {
+    const uint64_t random = rng();
+    value = ((random >> 63) != 0 ? 0xFFFF'FFFF'0000'0000ULL : 0) |
+        (random & 0xFFFF'FFFFULL);
+  }
+  const std::span<const uint64_t> span(values);
+  const TopLevelPolicyConfig config;
+  for (const size_t pairs : {size_t{1'024}, size_t{0}}) {
+    const auto profile = bitFlipAdmissionProfile(
+        span, SubIntSplitAdmission::kBitFlipTwoProfile, pairs);
+    EXPECT_EQ(profile.withinValueProbability[40], 0.0);
+    EXPECT_GT(profile.withinValueProbability[10], 0.4);
+    EXPECT_TRUE(bitFlipTwoProfileGate(profile, config)) << "pairs: " << pairs;
+  }
+}
+
+TEST(SubIntSplitTopLevelPolicyTest, twoProfileGateRejectsRandomColumns) {
+  std::mt19937_64 rng(kSeed);
+  std::vector<uint64_t> uniform(524'288);
+  for (auto& value : uniform) {
+    value = rng();
+  }
+  // SplitMix64 of the row number, a hash column.
+  std::vector<uint64_t> hashed(524'288);
+  for (size_t i = 0; i < hashed.size(); ++i) {
+    uint64_t z = (i + 1) * 0x9E37'79B9'7F4A'7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58'476D'1CE4'E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D0'49BB'1331'11EBULL;
+    hashed[i] = z ^ (z >> 31);
+  }
+  // Uniform below 2^40: the only step is the top of the width, which
+  // FixedBitWidth removes without a split.
+  std::vector<uint64_t> narrow(uniform.size());
+  for (size_t i = 0; i < narrow.size(); ++i) {
+    narrow[i] = uniform[i] >> 24;
+  }
+  const TopLevelPolicyConfig config;
+  for (const auto* column : {&uniform, &hashed, &narrow}) {
+    const std::span<const uint64_t> span(*column);
+    for (const size_t pairs : {size_t{1'024}, size_t{0}}) {
+      EXPECT_FALSE(bitFlipTwoProfileGate(
+          bitFlipAdmissionProfile(
+              span, SubIntSplitAdmission::kBitFlipTwoProfile, pairs),
+          config))
+          << "pairs: " << pairs;
+    }
+  }
+  // The packed-field stream still passes.
+  const auto packed = makePackedFieldsStream(10'001);
+  EXPECT_TRUE(bitFlipTwoProfileGate(
+      bitFlipAdmissionProfile(
+          std::span<const uint64_t>(packed),
+          SubIntSplitAdmission::kBitFlipTwoProfile,
+          1'024),
+      config));
+}
+
 TEST(SubIntSplitTopLevelPolicyTest, activeBitFlipEntropy) {
   BitFlipProfile profile;
   profile.numBits = 64;

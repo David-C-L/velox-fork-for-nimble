@@ -37,6 +37,10 @@ enum class SubIntSplitAdmission : uint8_t {
   /// bitFlipGradientGate() and the active-bit entropy guard must both admit
   /// for SubIntSplit to be a candidate.
   kBitFlipEntropy = 2,
+  /// bitFlipTwoProfileGate() decides: a step in the flip profile or in the
+  /// within-value profile (adjacent bits of one value, v XOR (v >> 1)) that
+  /// clears a floor scaled to the profiles' sampling error.
+  kBitFlipTwoProfile = 3,
 };
 
 /// Which encodings a SubIntSplit section, and every stream below one, may be
