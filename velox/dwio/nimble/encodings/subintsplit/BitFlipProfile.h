@@ -59,8 +59,8 @@ struct BitFlipProfile {
   std::array<double, kMaxBitWidth> withinValueProbability{};
   std::array<double, kMaxBitWidth> withinValueGradient{};
   size_t numWithinValues{0};
-  /// One past the highest bit that differs between any two adjacent sampled
-  /// values; bits at and above it are constant in the sample.
+  /// One past the highest bit that is not the same in every sampled value;
+  /// bits at and above it are constant in the sample.
   int sampledWidth{0};
 };
 
@@ -247,14 +247,21 @@ BitFlipProfile computeBitFlipProfile(
   std::array<uint64_t, kMaxBitWidth> flipCounts{};
   std::array<uint64_t, kMaxBitWidth> withinCounts{};
   const bool countWithin = withinValue == BitFlipWithinValue::kCount;
-  uint64_t anyFlip{0};
+  // Bits that differ between any sampled value and the first one: bits at
+  // and above the highest of them are the column's leading constant bits.
+  // Slow fields that never flip between adjacent sampled rows still vary
+  // across the sample, so they stay below the width.
+  const auto firstValue = static_cast<UnsignedT>(values[0]);
+  uint64_t anyVarying{0};
   size_t pairCount = 0;
   size_t chunkSize = 0;
   for (size_t i = 0; i < totalPairs; i += stride) {
     const auto value = static_cast<UnsignedT>(values[i]);
     flipWords[chunkSize] = static_cast<uint64_t>(static_cast<UnsignedT>(
         value ^ static_cast<UnsignedT>(values[i + 1])));
-    anyFlip |= flipWords[chunkSize];
+    anyVarying |= static_cast<uint64_t>(static_cast<UnsignedT>(
+        (value ^ firstValue) |
+        (static_cast<UnsignedT>(values[i + 1]) ^ firstValue)));
     if (countWithin) {
       // Bit b is set when bits b and b + 1 of the value differ; the top bit
       // compares against an implicit zero.
@@ -277,7 +284,8 @@ BitFlipProfile computeBitFlipProfile(
     detail::accumulateFlipCounts({withinWords.data(), chunkSize}, withinCounts);
   }
   profile.numPairs = pairCount;
-  profile.sampledWidth = anyFlip == 0 ? 0 : 64 - std::countl_zero(anyFlip);
+  profile.sampledWidth =
+      anyVarying == 0 ? 0 : 64 - std::countl_zero(anyVarying);
   if (countWithin) {
     profile.numWithinValues = pairCount;
     for (int b = 0; b < kBits; ++b) {
