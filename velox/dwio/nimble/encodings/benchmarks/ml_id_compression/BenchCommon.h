@@ -1853,6 +1853,27 @@ std::vector<EncoderEntry<T>> buildDefaultEncoders() {
     encoders.push_back(std::move(entry));
   }
 
+  // Uncompressed values (Trivial, the storage type's width) read through
+  // their view: the uncompressed reference for the read axes.
+  {
+    EncoderEntry<T> entry;
+    entry.name = "Trivial/view";
+    entry.family = "Baseline";
+    entry.variant = "trivial_view";
+    entry.isSequential = false;
+    entry.fastSkip = true;
+    entry.randomAccess = true;
+    entry.factory = [](const Vector<T>& data,
+                       const Encoding::Options& opts,
+                       const subintsplit::TuningConfig& tuning) {
+      auto impl =
+          std::make_unique<NimbleViewBenchTargetImpl<TrivialEncoding<T>>>();
+      impl->encode(data, opts, tuning);
+      return std::unique_ptr<NimbleBenchTargetBase<T>>(std::move(impl));
+    };
+    encoders.push_back(std::move(entry));
+  }
+
   {
     EncoderEntry<T> entry;
     entry.name = "FixedBitWidth/view";
