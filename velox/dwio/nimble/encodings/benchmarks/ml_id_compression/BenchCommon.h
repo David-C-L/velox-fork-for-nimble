@@ -404,6 +404,15 @@ struct NimbleBenchTargetBase {
       T* dst) = 0;
   virtual size_t payloadSize() const = 0;
 
+  /// Appends the byte ranges of the payload a gather of `ranges` loads, as
+  /// the reader computes them from its open state without decoding
+  /// (EncodingView::appendReadSpans). False when the target cannot tell.
+  virtual bool readSpans(
+      std::span<const nimble::RowRange> /*ranges*/,
+      std::vector<std::pair<const char*, size_t>>& /*spans*/) {
+    return false;
+  }
+
   /// Bytes this target holds in memory to serve reads, including the encoded
   /// payload, anything decoded and kept, and any index structure built over
   /// it. Pure, so a target that quietly held a decoded copy cannot be
@@ -487,6 +496,15 @@ struct NimbleBenchTargetImpl
   void skipThenMaterialize(std::span<const nimble::RowRange> ranges, T* dst)
       override {
     target.skipThenMaterialize(ranges, dst);
+  }
+  bool readSpans(
+      std::span<const nimble::RowRange> ranges,
+      std::vector<std::pair<const char*, size_t>>& spans) override {
+    if constexpr (requires { target.readSpans(ranges, spans); }) {
+      return target.readSpans(ranges, spans);
+    } else {
+      return false;
+    }
   }
   size_t payloadSize() const override {
     return target.payloadSize();
@@ -705,6 +723,18 @@ class NimbleViewBenchTargetImpl
     }
     buildAccessStructure();
     view_->read(ranges, {}, dst);
+  }
+
+  bool readSpans(
+      std::span<const nimble::RowRange> ranges,
+      std::vector<std::pair<const char*, size_t>>& spans) override {
+    buildAccessStructure();
+    std::vector<EncodingView::ByteSpan> viewSpans;
+    view_->appendReadSpans(ranges, viewSpans);
+    for (const auto& span : viewSpans) {
+      spans.emplace_back(span.data, span.size);
+    }
+    return true;
   }
 
   size_t payloadSize() const override {

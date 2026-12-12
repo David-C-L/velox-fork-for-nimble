@@ -74,6 +74,16 @@ DEFINE_string(
     "in aligned blocks of this many bytes before the gather runs. The "
     "fault-driven rows (one page per fault, and the device's read-ahead "
     "window) are always measured.");
+DEFINE_string(
+    mlidc_storage_span_gap_bytes,
+    "",
+    "With --mlidc_storage_dir, adds span-read rows (span-<gap>) for targets "
+    "whose reader can name the bytes a gather loads without decoding "
+    "(EncodingView::appendReadSpans): inside the timed gather, after the "
+    "open, the reader computes each stream's byte spans from the range list "
+    "and its stored indexes, merges spans closer than this many bytes into "
+    "one contiguous read, and requests all of them before reading. A "
+    "comma-separated list of gaps; empty, the default, adds no rows.");
 DEFINE_bool(
     mlidc_storage_open,
     false,
@@ -377,10 +387,18 @@ int runBenchmark() {
           if (backing.has_value()) {
             const bool reopen =
                 FLAGS_mlidc_storage_open && target->buildsAccessStructure();
+            // Set for a span-read mode: the gap below which spans merge.
+            std::optional<size_t> spanGap;
+            std::vector<std::pair<const char*, size_t>> spans;
             const auto gatherOnce = [&] {
               if (reopen) {
                 target->discardAccessStructure();
                 target->buildAccessStructure();
+              }
+              if (spanGap.has_value()) {
+                spans.clear();
+                target->readSpans(ranges, spans);
+                backing->prefetchSpans(spans, *spanGap);
               }
               target->skipThenMaterialize(ranges, sink.data());
             };
@@ -409,8 +427,21 @@ int runBenchmark() {
                    MADV_RANDOM,
                    static_cast<size_t>(ioBytes)});
             }
+            // Span reads, for targets that can name their bytes.
+            if (target->readSpans(ranges, spans)) {
+              for (const auto gap : parseIntegerList(
+                       FLAGS_mlidc_storage_span_gap_bytes)) {
+                modes.push_back(
+                    {"span-" + std::to_string(gap),
+                     MADV_RANDOM,
+                     static_cast<size_t>(gap)});
+              }
+            }
             for (const auto& mode : modes) {
               backing->advise(mode.advice);
+              spanGap = mode.name.rfind("span-", 0) == 0
+                  ? std::optional<size_t>{mode.ioBytes}
+                  : std::nullopt;
               std::vector<int64_t> times;
               std::vector<int64_t> readBytes;
               for (int i = 0; i < FLAGS_mlidc_storage_iters; ++i) {

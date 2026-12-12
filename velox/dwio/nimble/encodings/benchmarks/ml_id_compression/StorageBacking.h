@@ -137,6 +137,46 @@ class StorageBacking {
   }
 
   /// Bytes the file-backed part of the payload spans.
+  /// Requests byte ranges of the mapping ahead of a read: each is widened to
+  /// whole pages, ranges closer than `gapBytes` are merged into one
+  /// contiguous read, and every read is issued before any is waited on
+  /// (POSIX_FADV_WILLNEED), so they are in flight together. Returns the
+  /// number of reads issued.
+  size_t prefetchSpans(
+      const std::vector<std::pair<const char*, size_t>>& spans,
+      size_t gapBytes) const {
+    const auto* base = static_cast<const char*>(address_);
+    std::vector<std::pair<size_t, size_t>> ranges;
+    ranges.reserve(spans.size());
+    for (const auto& [data, size] : spans) {
+      const char* begin = std::max(data, base);
+      const char* end = std::min(data + size, base + length_);
+      if (begin >= end) {
+        continue;
+      }
+      ranges.emplace_back(
+          static_cast<size_t>(begin - base) / page_ * page_,
+          (static_cast<size_t>(end - base) + page_ - 1) / page_ * page_);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    size_t reads = 0;
+    for (size_t i = 0; i < ranges.size();) {
+      size_t begin = ranges[i].first;
+      size_t end = ranges[i].second;
+      for (++i; i < ranges.size() && ranges[i].first <= end + gapBytes; ++i) {
+        end = std::max(end, ranges[i].second);
+      }
+      end = std::min(end, length_);
+      ::posix_fadvise(
+          fd_,
+          static_cast<off_t>(begin),
+          static_cast<off_t>(end - begin),
+          POSIX_FADV_WILLNEED);
+      ++reads;
+    }
+    return reads;
+  }
+
   size_t length() const {
     return length_;
   }
