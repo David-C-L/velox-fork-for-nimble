@@ -109,6 +109,12 @@ struct SelectorConfig {
   /// estimate consistent between sample and full scan). Off by default, which
   /// leaves every plan unchanged. Evaluation only for now.
   bool costModelV2{false};
+  /// Adds the bytes Encoding::Options::storedOpenIndex writes to the RLE and
+  /// FrequencyPartition prices, so plans stay size-correct under it. Set it
+  /// together with that option. Nested selection's own estimates leave the
+  /// index out. Off by default, which leaves every plan
+  /// unchanged.
+  bool storedOpenIndex{false};
   /// Block size of the block-stratified sample the grid is costed on, or 0
   /// for a contiguous one. Read only by costModelV2's RLE model, which must
   /// not count a join between two sample blocks as a run. Set by the entry
@@ -884,6 +890,7 @@ inline auto restrictedSectionCostFn(
           costModelV2 = cfg.costModelV2,
           sampleBlockSize = cfg.sampleBlockSize,
           deltaCostModelV2 = cfg.deltaCostModelV2,
+          storedOpenIndex = cfg.storedOpenIndex,
           pricer = cfg.sectionSizePricer,
           choicePricer = cfg.sectionChoicePricer](
              const SectionMetrics& m,
@@ -932,7 +939,9 @@ inline auto restrictedSectionCostFn(
           excluded,
           costModelV2,
           sampleBlockSize,
-          deltaCostModelV2);
+          deltaCostModelV2,
+          nullptr,
+          storedOpenIndex);
     }
     candidateSink->emplace_back();
     SectionCost cell = bestSectionCost(
@@ -949,7 +958,8 @@ inline auto restrictedSectionCostFn(
         costModelV2,
         sampleBlockSize,
         deltaCostModelV2,
-        &candidateSink->back());
+        &candidateSink->back(),
+        storedOpenIndex);
     cell.candidateIndex = static_cast<int32_t>(candidateSink->size() - 1);
     return cell;
   };

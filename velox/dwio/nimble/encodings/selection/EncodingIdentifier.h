@@ -42,6 +42,9 @@ struct EncodingIdentifiers {
   struct RunLength {
     static constexpr NestedEncodingIdentifier RunLengths = 0;
     static constexpr NestedEncodingIdentifier RunValues = 1;
+    // Rows covered by every rle::kRunStartStride runs; only written under
+    // Encoding::Options::storedOpenIndex.
+    static constexpr NestedEncodingIdentifier RunStarts = 2;
   };
 
   struct SparseBool {
@@ -107,6 +110,9 @@ struct EncodingIdentifiers {
     // Unencoded partition (raw values that don't fit in any tier)
     static constexpr NestedEncodingIdentifier UnencodedValues = 14;
     static constexpr NestedEncodingIdentifier TierTags = 15;
+    // Every bucket's row count per kTagGroupRows rows; only written under
+    // Encoding::Options::storedOpenIndex.
+    static constexpr NestedEncodingIdentifier TagGroupCounts = 16;
   };
 
   struct Pfor {

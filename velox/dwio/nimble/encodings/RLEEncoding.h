@@ -93,6 +93,46 @@ void computeRuns(
   computeRuns(data, runLengths, runValues, [](const T value) { return value; });
 }
 
+/// Runs per entry of the stored run-start directory (see
+/// Encoding::Options::storedOpenIndex).
+inline constexpr uint32_t kRunStartStride = 64;
+
+/// Fewest runs for which the directory is written; below it a view decodes
+/// the run lengths on open at no measurable cost.
+inline constexpr uint32_t kMinRunsForRunStarts = 4 * kRunStartStride;
+
+/// Set in the run-lengths size word when a run-start directory follows the
+/// run lengths.
+inline constexpr uint32_t kRunStartsFlag = 1u << 31;
+
+/// The streams of an RLE payload:
+///   4 bytes: run-lengths size, kRunStartsFlag set if a directory follows
+///   run lengths (nested)
+///   with the flag: 4 bytes directory size, then the directory (nested
+///     uint32): the rows covered by runs [64 i, 64 i + 64), one entry per
+///     kRunStartStride runs
+///   run values (to the end of the encoding)
+struct Payload {
+  std::string_view runLengths;
+  std::string_view runStarts;
+  const char* values;
+};
+
+inline Payload readPayload(const char* pos) {
+  Payload payload;
+  const uint32_t sizeWord = encoding::readUint32(pos);
+  const uint32_t runLengthsSize = sizeWord & ~kRunStartsFlag;
+  payload.runLengths = {pos, runLengthsSize};
+  pos += runLengthsSize;
+  if ((sizeWord & kRunStartsFlag) != 0) {
+    const uint32_t runStartsSize = encoding::readUint32(pos);
+    payload.runStarts = {pos, runStartsSize};
+    pos += runStartsSize;
+  }
+  payload.values = pos;
+  return payload;
+}
+
 } // namespace rle
 
 namespace internal {
@@ -119,9 +159,7 @@ class RLEEncodingBase
       : TypedEncoding<T, physicalType>(pool, data, options),
         materializedRunLengths_{EncodingFactory().create(
             pool,
-            {data.data() + this->dataOffset() + 4,
-             *reinterpret_cast<const uint32_t*>(
-                 data.data() + this->dataOffset())},
+            rle::readPayload(data.data() + this->dataOffset()).runLengths,
             stringBufferFactory,
             options)} {}
 
@@ -214,14 +252,52 @@ class RLEEncodingBase
           selection, runValues, scopedBuffer.get(), options);
     }
 
+    // The run-start directory: the rows each kRunStartStride runs cover, so
+    // a view finds a row's runs without decoding the lengths before them.
+    std::string_view serializedRunStarts;
+    const bool storeRunStarts = options.storedOpenIndex &&
+        !std::is_same_v<T, bool> &&
+        runLengths.size() >= rle::kMinRunsForRunStarts;
+    if (storeRunStarts) {
+      Vector<uint32_t> runStarts(pool);
+      runStarts.reserve(runLengths.size() / rle::kRunStartStride + 1);
+      for (size_t run = 0; run < runLengths.size();
+           run += rle::kRunStartStride) {
+        const size_t stop =
+            std::min<size_t>(runLengths.size(), run + rle::kRunStartStride);
+        uint32_t rows = 0;
+        for (size_t i = run; i < stop; ++i) {
+          rows += runLengths[i];
+        }
+        runStarts.push_back(rows);
+      }
+      serializedRunStarts = selection.template encodeNested<uint32_t>(
+          EncodingIdentifiers::RunLength::RunStarts,
+          runStarts,
+          scopedBuffer.get(),
+          options);
+    }
+    NIMBLE_CHECK_LT(serializedRunLengths.size(), rle::kRunStartsFlag);
+
     const uint32_t encodingSize =
         Encoding::serializePrefixSize(valueCount, useVarint) + 4 +
-        serializedRunLengths.size() + serializedRunValues.size();
+        serializedRunLengths.size() +
+        (storeRunStarts ? 4 + serializedRunStarts.size() : 0) +
+        serializedRunValues.size();
     char* reserved = buffer.reserve(encodingSize);
     char* pos = reserved;
     Encoding::serializePrefix(
         EncodingType::RLE, TypeTraits<T>::dataType, valueCount, useVarint, pos);
-    encoding::writeString(serializedRunLengths, pos);
+    if (storeRunStarts) {
+      encoding::writeUint32(
+          static_cast<uint32_t>(serializedRunLengths.size()) |
+              rle::kRunStartsFlag,
+          pos);
+      encoding::writeBytes(serializedRunLengths, pos);
+      encoding::writeString(serializedRunStarts, pos);
+    } else {
+      encoding::writeString(serializedRunLengths, pos);
+    }
     encoding::writeBytes(serializedRunValues, pos);
     NIMBLE_DCHECK_EQ(pos - reserved, encodingSize, "Encoding size mismatch.");
     return {reserved, encodingSize};
@@ -241,10 +317,10 @@ class RLEEncodingBase
 
     const auto sourcePrefixSize =
         EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);
-    const char* pos = encoded.data() + sourcePrefixSize;
-    const auto runLengthsSize = encoding::readUint32(pos);
-    const std::string_view runLengthsData{pos, runLengthsSize};
-    pos += runLengthsSize;
+    // A slice is written without a run-start directory.
+    const auto payload = rle::readPayload(encoded.data() + sourcePrefixSize);
+    const std::string_view runLengthsData = payload.runLengths;
+    const char* pos = payload.values;
     const std::string_view runValuesData{
         pos, static_cast<size_t>(encoded.data() + encoded.size() - pos)};
 
@@ -299,9 +375,7 @@ class RLEEncodingBase
   }
 
   const char* getValuesStart() const {
-    return this->data_.data() + this->dataOffset() + 4 +
-        *reinterpret_cast<const uint32_t*>(
-               this->data_.data() + this->dataOffset());
+    return rle::readPayload(this->data_.data() + this->dataOffset()).values;
   }
 
   RLEEncoding& derived() {
@@ -648,6 +722,10 @@ class RLEEncoding final : public internal::RLEEncodingBase<T, RLEEncoding<T>> {
         estimateRunValuesSize(runCount, statistics, options);
     const uint64_t outerEncodingSize =
         EncodingPrefix::kFixedPrefixSize + sizeof(uint32_t);
+    // The run-start directory of Encoding::Options::storedOpenIndex is left
+    // out: at about a tenth of a bit per run it is below this estimate's own
+    // error, and counting it only moves near-ties between candidates. The
+    // split planner prices it (subintsplit::storedRunStartsCostBits).
     return outerEncodingSize + runValuesEncodingSize + runLengthsEncodingSize;
   }
 

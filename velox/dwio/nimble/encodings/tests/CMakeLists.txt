@@ -91,6 +91,7 @@ if(NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS)
       SubIntSplitSectionCandidatesTest.cpp
       SubIntSplitEncodingViewTest.cpp
       FrequencyPartitionEncodingViewTest.cpp
+      StoredOpenIndexTest.cpp
       SubIntSplitTopLevelPolicyTest.cpp
       SubIntSplitSelectorTest.cpp
       SubIntSplitSizeEstimateTest.cpp

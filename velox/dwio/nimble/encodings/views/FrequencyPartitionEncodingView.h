@@ -111,6 +111,7 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     }
 
     std::string_view tagStream;
+    std::string_view groupCountsStream;
     if (pos < end) {
       const auto formatVersion = encoding::read<uint8_t>(pos);
       const auto indexType =
@@ -119,8 +120,12 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       if (formatVersion == FpEncoding::kFormatVersion &&
           indexType == FreqPartIndexType::TierTagArray) {
         encoding::read<uint8_t>(pos); // Packed tag width, unused here.
-        pos += 3; // Padding.
+        const auto flags = encoding::read<uint8_t>(pos);
+        pos += 2; // Padding.
         tagStream = nextStream();
+        if ((flags & FpEncoding::kTagGroupCountsFlag) != 0) {
+          groupCountsStream = nextStream();
+        }
       }
     }
     if (tagStream.empty() && this->rowCount_ > 0) {
@@ -152,7 +157,18 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       fallback_ = detail::createTypedEncodingViewOrMaterialized<T>(
           fallbackStream, this->pool_, options);
     }
-    buildTagIndex(tagStream, encodingFactory, partitionSizes);
+    if (!groupCountsStream.empty()) {
+      openFromGroupCounts(
+          tagStream, groupCountsStream, encodingFactory, partitionSizes);
+    } else {
+      buildTagIndex(tagStream, encodingFactory, partitionSizes);
+    }
+  }
+
+  /// Whether the view opened from stored tag-group counts, decoding tags
+  /// only for the groups a read touches.
+  bool opensLazily() const {
+    return lazy_;
   }
 
   ~FrequencyPartitionEncodingView() override {
@@ -313,6 +329,136 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     }
   }
 
+  // --- Open from stored tag-group counts ---
+  //
+  // The counts give every bucket's rank at the first row of each group of
+  // kGroupRows rows. They are decoded on open (numTiers_ entries per group);
+  // blocks_ is sized as in buildTagIndex() but left unwritten. A read fills
+  // the blocks of the groups it touches from the tag view the first time
+  // each is touched; later reads find them filled.
+
+  static constexpr uint32_t kGroupRows = FpEncoding::kTagGroupRows;
+  static constexpr uint32_t kGroupBlocks = kGroupRows / kStride;
+  static_assert(kGroupRows % kStride == 0);
+  static constexpr uint32_t kFillStripes = 16;
+  // Group states: only the first block's header, or every block.
+  static constexpr uint8_t kHeaderFilled = 1;
+  static constexpr uint8_t kGroupFilled = 2;
+
+  void openFromGroupCounts(
+      std::string_view tagStream,
+      std::string_view groupCountsStream,
+      const EncodingFactory& encodingFactory,
+      const std::vector<uint32_t>& partitionSizes) {
+    const uint32_t rowCount = this->rowCount_;
+    const uint32_t numBlocks = (rowCount + kStride - 1) / kStride;
+    numGroups_ = (rowCount + kGroupRows - 1) / kGroupRows;
+    tags_ = detail::createTypedEncodingViewOrMaterialized<uint32_t>(
+        tagStream, this->pool_, this->options_);
+    NIMBLE_CHECK_NOT_NULL(tags_);
+    NIMBLE_CHECK_EQ(tags_->rowCount(), rowCount);
+
+    auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
+    auto groupCounts = encodingFactory.create(
+        *this->pool_, groupCountsStream, noStringBufferFactory);
+    NIMBLE_CHECK_EQ(
+        groupCounts->rowCount(), static_cast<uint64_t>(numGroups_) * numTiers_);
+    std::vector<uint32_t> counts(groupCounts->rowCount());
+    groupCounts->materialize(groupCounts->rowCount(), counts.data());
+    // groupRanks_[g] holds every bucket's rank at the first row of group g,
+    // and the totals at numGroups_.
+    groupRanks_.resize(static_cast<size_t>(numGroups_) + 1);
+    std::array<uint32_t, kMaxBuckets> ranks{};
+    for (uint32_t group = 0; group < numGroups_; ++group) {
+      groupRanks_[group] = ranks;
+      const uint32_t rows =
+          std::min(kGroupRows, rowCount - group * kGroupRows);
+      uint32_t inTiers = 0;
+      for (uint32_t tier = 0; tier < numTiers_; ++tier) {
+        const uint32_t count =
+            counts[static_cast<size_t>(group) * numTiers_ + tier];
+        ranks[tier] += count;
+        inTiers += count;
+      }
+      NIMBLE_CHECK_LE(inTiers, rows);
+      ranks[numTiers_] += rows - inTiers;
+    }
+    groupRanks_[numGroups_] = ranks;
+    for (uint32_t bucket = 0; bucket < partitionSizes.size(); ++bucket) {
+      NIMBLE_CHECK_EQ(ranks[bucket], partitionSizes[bucket]);
+    }
+
+    blocks_.resize(static_cast<size_t>(numBlocks) * kBlockBytes + kHeaderBytes);
+    auto* totals =
+        blocks_.data() + static_cast<size_t>(numBlocks) * kBlockBytes;
+    std::memset(totals, 0, kHeaderBytes);
+    std::memcpy(totals, ranks.data(), kMaxBuckets * sizeof(uint32_t));
+    groupStates_ = std::make_unique<std::atomic<uint8_t>[]>(numGroups_);
+    for (uint32_t group = 0; group < numGroups_; ++group) {
+      groupStates_[group].store(0, std::memory_order_relaxed);
+    }
+    lazy_ = true;
+  }
+
+  // Makes the blocks of rows [offset, end) readable, and the header of the
+  // block holding `end`, which a range read takes its end ranks from.
+  void ensureRows(uint32_t offset, uint32_t end) const {
+    if (!lazy_) {
+      return;
+    }
+    const uint32_t last = (end - 1) / kGroupRows;
+    for (uint32_t group = offset / kGroupRows; group <= last; ++group) {
+      if (FOLLY_UNLIKELY(
+              groupStates_[group].load(std::memory_order_acquire) !=
+              kGroupFilled)) {
+        fillGroup(group, /*headerOnly=*/false);
+      }
+    }
+    if (end % kGroupRows == 0 && end / kGroupRows < numGroups_ &&
+        groupStates_[end / kGroupRows].load(std::memory_order_acquire) == 0) {
+      fillGroup(end / kGroupRows, /*headerOnly=*/true);
+    }
+  }
+
+  FOLLY_NOINLINE void fillGroup(uint32_t group, bool headerOnly) const {
+    std::lock_guard<std::mutex> lock{fillMutexes_[group % kFillStripes]};
+    const uint8_t state = groupStates_[group].load(std::memory_order_relaxed);
+    if (state == kGroupFilled || (headerOnly && state == kHeaderFilled)) {
+      return;
+    }
+    auto* out = const_cast<uint8_t*>(blocks_.data()) +
+        static_cast<size_t>(group) * kGroupBlocks * kBlockBytes;
+    std::array<uint32_t, kMaxBuckets> counts = groupRanks_[group];
+    if (headerOnly) {
+      std::memset(out, 0, kHeaderBytes);
+      std::memcpy(out, counts.data(), kMaxBuckets * sizeof(uint32_t));
+      groupStates_[group].store(kHeaderFilled, std::memory_order_release);
+      return;
+    }
+    const uint32_t start = group * kGroupRows;
+    const uint32_t rows = std::min(kGroupRows, this->rowCount_ - start);
+    std::array<uint32_t, kGroupRows> wide;
+    tags_->read(start, rows, wide.data());
+    for (uint32_t done = 0; done < rows; done += kStride) {
+      std::memset(out, 0, kHeaderBytes);
+      std::memcpy(out, counts.data(), kMaxBuckets * sizeof(uint32_t));
+      auto* blockTags = out + kHeaderBytes;
+      const uint32_t count = std::min(kStride, rows - done);
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto bucket =
+            static_cast<uint8_t>(std::min(wide[done + i], numTiers_));
+        blockTags[i] = bucket;
+        ++counts[bucket];
+      }
+      std::fill(blockTags + count, blockTags + kStride, kPadTag);
+      out += kBlockBytes;
+    }
+    NIMBLE_CHECK(
+        counts == groupRanks_[group + 1],
+        "FrequencyPartition tag-group counts do not match the tags.");
+    groupStates_[group].store(kGroupFilled, std::memory_order_release);
+  }
+
   uint8_t tagAt(uint32_t row) const {
     return blockTags(block(row / kStride))[row % kStride];
   }
@@ -383,6 +529,7 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     if (decoded_) {
       return decoded_->readAt(index);
     }
+    ensureRows(index, index + 1);
     const auto bucket = tagAt(index);
     return detail::castFromPhysicalType<T>(
         valueAt(bucket, rankAt(bucket, index)));
@@ -396,6 +543,7 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     if (const auto* cached = cached_.load(std::memory_order_acquire)) {
       return cached[index];
     }
+    ensureRows(index, index + 1);
     const auto bucket = tagAt(index);
     return valueAt(bucket, rankAt(bucket, index));
   }
@@ -454,6 +602,7 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       }
       return;
     }
+    ensureRows(offset, offset + length);
     std::array<uint32_t, kMaxBuckets> ranks;
     ranksAt(offset, ranks);
     const uint32_t skip = offset % kStride;
@@ -508,6 +657,9 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
   void scanRange(uint32_t offset, uint32_t length, physicalType* output) const {
     const uint32_t numBuckets = numTiers_ + 1;
     const uint32_t end = offset + length;
+    if (length > 0) {
+      ensureRows(offset, end);
+    }
     std::array<uint32_t, kMaxBuckets> ranks;
     std::array<uint32_t, kMaxBuckets> endRanks;
     ranksAt(offset, ranks);
@@ -771,6 +923,13 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
   std::unique_ptr<TypedEncodingView<T>> fallback_;
   // 256-row blocks of ranks and tags; see kHeaderBytes.
   Vector<uint8_t> blocks_;
+  // Set when opened from stored tag-group counts.
+  bool lazy_{false};
+  uint32_t numGroups_{0};
+  std::unique_ptr<TypedEncodingView<uint32_t>> tags_;
+  std::vector<std::array<uint32_t, kMaxBuckets>> groupRanks_;
+  std::unique_ptr<std::atomic<uint8_t>[]> groupStates_;
+  mutable std::array<std::mutex, kFillStripes> fillMutexes_;
   // Set, and nothing else, when the stream has no TierTagArray index.
   std::unique_ptr<TypedEncodingView<T>> decoded_;
   // The full scan's decoded values (kCacheable only), filled once under

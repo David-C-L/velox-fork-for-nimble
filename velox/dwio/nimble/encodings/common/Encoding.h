@@ -141,6 +141,16 @@ class Encoding {
     /// fewer dependent loads on the hot path.
     bool frequencyPartitionResolveTierValues = true;
 
+    /// EXPERIMENTATION: When true, RLE and FrequencyPartition (TierTagArray)
+    /// store a small open index next to their streams, so a view opens
+    /// without decoding per-run or per-row state: RLE stores the rows covered
+    /// by every rle::kRunStartStride runs, FrequencyPartition stores every
+    /// bucket's row count per kTagGroupRows rows. A view then decodes run
+    /// lengths and tags for the parts a read touches only. The index is
+    /// flagged in the stream, so readers are self-describing; off by default,
+    /// which leaves encoded bytes unchanged.
+    bool storedOpenIndex{false};
+
     /// Block size for BlockBitPacking encoding. Determines how many rows
     /// are packed per block. Written to the stream header; the reader
     /// reads it back from the stream (self-describing).

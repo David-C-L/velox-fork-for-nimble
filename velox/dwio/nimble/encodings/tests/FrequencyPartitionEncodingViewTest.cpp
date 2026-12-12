@@ -44,6 +44,9 @@ class FrequencyPartitionEncodingViewTest
   // input order): every row, random points, index lists, ranges starting on,
   // just before and just after multiples of 256, random ranges and range
   // lists.
+  // Encodes with Encoding::Options::storedOpenIndex when set.
+  bool storedOpenIndex_{false};
+
   template <typename T>
   void expectViewMatches(
       const nimble::Vector<T>& values,
@@ -55,6 +58,7 @@ class FrequencyPartitionEncodingViewTest
         "rows={} index={}", values.size(), static_cast<int>(indexType)));
     nimble::Encoding::Options options;
     options.frequencyPartitionIndex = static_cast<uint8_t>(indexType);
+    options.storedOpenIndex = storedOpenIndex_;
     const auto serialized =
         nimble::test::Encoder<nimble::FrequencyPartitionEncoding<T>>::encode(
             *buffer_, values, nimble::CompressionType::Uncompressed, options);
@@ -83,6 +87,10 @@ class FrequencyPartitionEncodingViewTest
     const auto openView = [&]() {
       auto view = nimble::createEncodingView(serialized, pool_.get(), options);
       EXPECT_NE(dynamic_cast<View*>(view.get()), nullptr);
+      if (auto* typed = dynamic_cast<View*>(view.get());
+          typed != nullptr && !storedOpenIndex_) {
+        EXPECT_FALSE(typed->opensLazily());
+      }
       if (view != nullptr) {
         EXPECT_EQ(view->rowCount(), rowCount);
       }
@@ -264,6 +272,25 @@ class FrequencyPartitionEncodingViewTest
     return values;
   }
 };
+
+// With stored tag-group counts the view fills its tag blocks a group of 1024
+// rows at a time; every read shape of expectViewMatches must still match, at
+// lengths on, just under and just over a group.
+TEST_F(FrequencyPartitionEncodingViewTest, storedOpenIndex) {
+  storedOpenIndex_ = true;
+  for (const uint32_t rows : {1'023u, 1'024u, 1'025u, 4'096u, 70'001u}) {
+    for (const uint32_t distinct : {1u, 3u, 20u, 5'000u}) {
+      SCOPED_TRACE(fmt::format("rows={} distinct={}", rows, distinct));
+      expectViewMatches(
+          zipf<uint64_t>(rows, distinct, distinct),
+          nimble::FreqPartIndexType::TierTagArray,
+          rows);
+    }
+  }
+  expectViewMatches(zipf<uint8_t>(10'000, 200, 11));
+  expectViewMatches(zipf<uint16_t>(3'000, 3'000, 13));
+  expectViewMatches(zipf<uint32_t>(50'000, 40, 15));
+}
 
 TEST_F(FrequencyPartitionEncodingViewTest, tierCounts) {
   // One tier (a single value) up to all six, at a length that is not a

@@ -18,6 +18,7 @@
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/encodings/BitRangeSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
+#include "velox/dwio/nimble/encodings/RLEEncoding.h"
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
 #include "velox/dwio/nimble/encodings/subintsplit/Format.h"
 #include "velox/dwio/nimble/encodings/subintsplit/SectionAccumulator.h"
@@ -407,22 +408,30 @@ void traverseEncodings(
       break;
     }
     case EncodingType::RLE: {
-      const char* pos = stream.data() + dataOffset;
-      const uint32_t runLengthBytes = encoding::readUint32(pos);
+      const auto payload = rle::readPayload(stream.data() + dataOffset);
       traverseEncodings(
-          {pos, runLengthBytes},
+          payload.runLengths,
           level + 1,
           0,
           "Lengths",
           useVarintRowCount,
           visitor);
       if (dataType != DataType::Bool) {
-        pos += runLengthBytes;
+        const char* pos = payload.values;
         traverseEncodings(
             {pos, stream.size() - (pos - stream.data())},
             level + 1,
             1,
             "Values",
+            useVarintRowCount,
+            visitor);
+      }
+      if (!payload.runStarts.empty()) {
+        traverseEncodings(
+            payload.runStarts,
+            level + 1,
+            2,
+            "RunStarts",
             useVarintRowCount,
             visitor);
       }

@@ -79,6 +79,12 @@
 //   [tagStreamByteCount]: nested encoding of the tag per row (tag = tier
 //                         index 0..numTiers-1, or numTiers for fallback);
 //                         decoded and repacked LSB-first for reads.
+//   With padding byte 0 == kTagGroupCountsFlag (storedOpenIndex):
+//   4 bytes: groupCountsByteCount
+//   [groupCountsByteCount]: nested uint32 encoding, for every kTagGroupRows
+//                         rows the count of each tier's rows in the group
+//                         (numTiers entries per group; the fallback's count
+//                         is the remainder).
 //
 // Index payload layout (EliasFano):
 //   For each non-empty tier (same order as above):
@@ -116,6 +122,15 @@ class FrequencyPartitionEncoding
   // copy of this constant.
   static constexpr double kFrequencyPartitionNestedIndexDiscount = 1.0;
   static constexpr uint32_t kRankSampleStride = 256;
+
+  /// Rows per entry of the stored tag-group counts (see
+  /// Encoding::Options::storedOpenIndex): a view decodes tags a group at a
+  /// time. A multiple of kRankSampleStride.
+  static constexpr uint32_t kTagGroupRows = 1024;
+
+  /// Set in the first padding byte of the TierTagArray payload when the
+  /// tag-group counts follow the tag stream.
+  static constexpr uint8_t kTagGroupCountsFlag = 1;
   // Upper bound on tiers: one per entry of the key-bit table
   // {1, 2, 4, 8, 16, 32}, which is what encode() fills.
   static constexpr uint32_t kMaxTiers = 6;
@@ -315,6 +330,9 @@ class FrequencyPartitionEncoding
                   /*maxValue=*/tiersCreated, // tag values span 0..numTiers
                   options)) *
               kFrequencyPartitionNestedIndexDiscount));
+          // The tag-group counts of Encoding::Options::storedOpenIndex are
+          // left out, as RLE leaves out its run starts; the split planner
+          // prices them (subintsplit::storedTagGroupCountsCostBits).
           break;
         }
         case FreqPartIndexType::EliasFano: {
@@ -770,6 +788,10 @@ class FrequencyPartitionEncoding
 
   // TierTagArray fields
   uint8_t tagBits_;
+  // The tag stream's own encoding and whether tag-group counts follow it,
+  // for debugString().
+  EncodingType tagEncodingType_{EncodingType::Trivial};
+  bool hasTagGroupCounts_{false};
   Vector<uint8_t> tagArray_;
   // Flattened [numBuckets x numSamplesPerBucket] table: tierRankSamples_
   // [t * numRankSamplesPerBucket_ + si] = count of tag==t in positions
@@ -964,13 +986,16 @@ FrequencyPartitionEncoding<T>::FrequencyPartitionEncoding(
 
         case FreqPartIndexType::TierTagArray: {
           tagBits_ = encoding::read<uint8_t>(pos);
-          pos += 3; // skip alignment padding
+          const auto tagFlags = encoding::read<uint8_t>(pos);
+          pos += 2; // skip alignment padding
           const uint32_t tagStreamBytes = encoding::readUint32(pos);
           {
             auto tagEncoding = encodingFactory.create(
                 *this->pool_,
                 std::string_view(pos, tagStreamBytes),
                 stringBufferFactory);
+            tagEncodingType_ = tagEncoding->encodingType();
+            hasTagGroupCounts_ = (tagFlags & kTagGroupCountsFlag) != 0;
             Vector<uint32_t> tagValues(this->pool_);
             tagValues.resize(totalRowCount_);
             tagEncoding->materialize(totalRowCount_, tagValues.data());
@@ -995,6 +1020,12 @@ FrequencyPartitionEncoding<T>::FrequencyPartitionEncoding(
             }
           }
           pos += tagStreamBytes;
+          // The tag-group counts serve views only; this decoder has every
+          // tag in hand.
+          if ((tagFlags & kTagGroupCountsFlag) != 0) {
+            const uint32_t groupCountsBytes = encoding::readUint32(pos);
+            pos += groupCountsBytes;
+          }
 
           // Single O(N) pass: build per-tier sampled rank index, flattened
           // into one [numBuckets x numSamples] buffer (see tierRankSamples_)
@@ -1757,13 +1788,47 @@ std::string_view FrequencyPartitionEncoding<T>::encode(
             {tagValues},
             scopedBuffer.get(),
             options);
+    const bool storeGroupCounts = options.storedOpenIndex && numTiers > 0;
     indexPayload.push_back(static_cast<char>(tagBits));
-    indexPayload.resize(indexPayload.size() + 3, '\0');
+    indexPayload.push_back(
+        storeGroupCounts ? static_cast<char>(kTagGroupCountsFlag) : '\0');
+    indexPayload.resize(indexPayload.size() + 2, '\0');
     const uint32_t nestedBytes = static_cast<uint32_t>(serializedTags.size());
     const char* bc = reinterpret_cast<const char*>(&nestedBytes);
     indexPayload.insert(indexPayload.end(), bc, bc + 4);
     indexPayload.insert(
         indexPayload.end(), serializedTags.begin(), serializedTags.end());
+    if (storeGroupCounts) {
+      // Each tier's rows per group of kTagGroupRows rows, from which a view
+      // has every bucket's rank at a group's first row without decoding the
+      // tags before it.
+      const uint32_t numGroups =
+          (valueCount + kTagGroupRows - 1) / kTagGroupRows;
+      Vector<uint32_t> groupCounts(pool);
+      groupCounts.resize(static_cast<size_t>(numGroups) * numTiers);
+      std::fill(groupCounts.begin(), groupCounts.end(), 0);
+      for (uint32_t row = 0; row < valueCount; ++row) {
+        const uint32_t tag = tagValues[row];
+        if (tag < numTiers) {
+          ++groupCounts[static_cast<size_t>(row / kTagGroupRows) * numTiers +
+                        tag];
+        }
+      }
+      const std::string_view serializedGroupCounts =
+          selection.template encodeNested<uint32_t>(
+              EncodingIdentifiers::FrequencyPartition::TagGroupCounts,
+              {groupCounts},
+              scopedBuffer.get(),
+              options);
+      const uint32_t groupCountsBytes =
+          static_cast<uint32_t>(serializedGroupCounts.size());
+      const char* gc = reinterpret_cast<const char*>(&groupCountsBytes);
+      indexPayload.insert(indexPayload.end(), gc, gc + 4);
+      indexPayload.insert(
+          indexPayload.end(),
+          serializedGroupCounts.begin(),
+          serializedGroupCounts.end());
+    }
 
   } else if (indexType == FreqPartIndexType::EliasFano) {
     // Build per-tier Elias-Fano position encodings.
@@ -1914,6 +1979,12 @@ std::string FrequencyPartitionEncoding<T>::debugString(int offset) const {
       tiers_.size(),
       unencodedValues_.size(),
       idxName);
+  if (indexType_ == FreqPartIndexType::TierTagArray) {
+    log += fmt::format(
+        ", tags={}{}",
+        toString(tagEncodingType_),
+        hasTagGroupCounts_ ? "+groupCounts" : "");
+  }
 
   for (size_t i = 0; i < tiers_.size(); ++i) {
     const auto& tier = tiers_[i];

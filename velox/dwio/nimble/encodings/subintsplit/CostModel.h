@@ -30,6 +30,7 @@
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
 #include "velox/dwio/nimble/encodings/FrequencyPartitionEncoding.h"
 #include "velox/dwio/nimble/encodings/HuffmanEncoding.h"
+#include "velox/dwio/nimble/encodings/RLEEncoding.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/SparseBoolEncoding.h"
 #include "velox/dwio/nimble/encodings/TrivialEncoding.h"
@@ -902,6 +903,39 @@ inline double frequencyPartitionCostBits(
   return kOuterHeaderBits + keyCostBits + indexBits + kTierOverheadBits;
 }
 
+/// Bits Encoding::Options::storedOpenIndex adds to an RLE section of
+/// `numValues` rows: one entry per rle::kRunStartStride runs holding the rows
+/// those runs cover, priced at the width of 64 average runs plus two bits of
+/// spread. Zero below rle::kMinRunsForRunStarts runs, where none is written.
+inline double
+storedRunStartsCostBits(const SectionMetrics& m, size_t numValues) noexcept {
+  if (numValues == 0 || m.avgRunLength <= 0.0) {
+    return 0.0;
+  }
+  const double runs = static_cast<double>(numValues) / m.avgRunLength;
+  if (runs < static_cast<double>(rle::kMinRunsForRunStarts)) {
+    return 0.0;
+  }
+  const double entryBits = std::ceil(std::log2(
+                               static_cast<double>(rle::kRunStartStride) *
+                               std::max(1.0, m.avgRunLength))) +
+      2.0;
+  return runs / static_cast<double>(rle::kRunStartStride) * entryBits;
+}
+
+/// Bits Encoding::Options::storedOpenIndex adds to a FrequencyPartition
+/// section of `numValues` rows: one count of up to kTagGroupRows per tier
+/// for every kTagGroupRows rows.
+inline double
+storedTagGroupCountsCostBits(const SectionMetrics& m, size_t numValues) noexcept {
+  constexpr double kGroupRows =
+      static_cast<double>(FrequencyPartitionEncoding<uint64_t>::kTagGroupRows);
+  const double countBits = std::ceil(std::log2(kGroupRows + 1.0));
+  return static_cast<double>(numValues) / kGroupRows *
+      static_cast<double>(frequencyPartitionNumTiers(m.uniqueCount)) *
+      countBits;
+}
+
 /// Encodings a segment may be costed against. An empty set means all of them,
 /// which is what production selection uses; a restricted set is how an
 /// experiment holds the inventory fixed while something else varies.
@@ -968,9 +1002,13 @@ inline SectionCost bestSectionCost(
     bool costModelV2 = false,
     size_t sampleBlockSize = 0,
     bool deltaCostModelV2 = false,
-    std::vector<SectionCandidate>* candidates = nullptr) noexcept {
+    std::vector<SectionCandidate>* candidates = nullptr,
+    bool storedOpenIndex = false) noexcept {
   SectionCost best;
-  auto consider = [&](double sizeBits, EncodingType type) noexcept {
+  auto consider = [&](double sizeBits,
+                      EncodingType type,
+                      double indexBits = 0.0) noexcept {
+    sizeBits += indexBits;
     if (!allowed.empty() && allowed.count(type) == 0) {
       return;
     }
@@ -1015,7 +1053,8 @@ inline SectionCost bestSectionCost(
                 // A sample of the whole stream is contiguous.
                 numValues < fullCount ? sampleBlockSize : 0)
           : rleCostBits(m, numValues, bitWidth),
-      EncodingType::RLE);
+      EncodingType::RLE,
+      storedOpenIndex ? storedRunStartsCostBits(m, numValues) : 0.0);
   consider(varintCostBits(m, numValues, bitWidth), EncodingType::Varint);
   // Dictionary only where the stream's estimated alphabet is small enough
   // against the stream's rows for indices to beat values. Must use the
@@ -1053,7 +1092,8 @@ inline SectionCost bestSectionCost(
   if (m.uniqueCount > 0 && !m.uniqueCountCapped && m.uniqueCount <= 1024) {
     consider(
         frequencyPartitionCostBits(m, numValues, bitWidth),
-        EncodingType::FrequencyPartition);
+        EncodingType::FrequencyPartition,
+        storedOpenIndex ? storedTagGroupCountsCostBits(m, numValues) : 0.0);
   }
   // Huffman is only viable within its supported alphabet size; skip the
   // Statistics<uint64_t>::create() call entirely otherwise, since it is the
