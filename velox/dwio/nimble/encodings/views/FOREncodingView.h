@@ -72,15 +72,16 @@ class FOREncodingView final : public TypedEncodingView<T> {
       frameShift_ = std::countr_zero(frameSize_);
     }
 
+    // The per-frame streams are read whole, in one pass each: a nested
+    // stream may be costly to position in (Huffman decodes from a checkpoint),
+    // which a read per frame would pay once per frame.
     const auto bitWidthsSize = varint::readVarint32(&pos);
     auto bitWidths = detail::createTypedEncodingViewOrMaterialized<uint8_t>(
         {pos, bitWidthsSize}, pool, options);
     NIMBLE_CHECK_NOT_NULL(bitWidths);
     NIMBLE_CHECK_EQ(bitWidths->rowCount(), numFrames_);
     bitWidths_.resize(numFrames_);
-    for (uint32_t frame = 0; frame < numFrames_; ++frame) {
-      bitWidths_[frame] = bitWidths->readAt(frame);
-    }
+    bitWidths->read(0, numFrames_, bitWidths_.data());
     pos += bitWidthsSize;
 
     const auto referencesSize = varint::readVarint32(&pos);
@@ -90,9 +91,7 @@ class FOREncodingView final : public TypedEncodingView<T> {
     NIMBLE_CHECK_NOT_NULL(references);
     NIMBLE_CHECK_EQ(references->rowCount(), numFrames_);
     references_.resize(numFrames_);
-    for (uint32_t frame = 0; frame < numFrames_; ++frame) {
-      references_[frame] = references->readAt(frame);
-    }
+    references->read(0, numFrames_, references_.data());
     pos += referencesSize;
 
     bitOffsets_.resize(numFrames_);
@@ -101,9 +100,7 @@ class FOREncodingView final : public TypedEncodingView<T> {
         {pos, bitOffsetsSize}, pool, options);
     NIMBLE_CHECK_NOT_NULL(bitOffsets);
     NIMBLE_CHECK_EQ(bitOffsets->rowCount(), numFrames_);
-    for (uint32_t frame = 0; frame < numFrames_; ++frame) {
-      bitOffsets_[frame] = bitOffsets->readAt(frame);
-    }
+    bitOffsets->read(0, numFrames_, bitOffsets_.data());
     pos += bitOffsetsSize;
 
     const auto packedDataSize = varint::readVarint32(&pos);
