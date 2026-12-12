@@ -131,6 +131,34 @@ class FOREncodingView final : public TypedEncodingView<T> {
     packedDataBytes_ = payload.size();
   }
 
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    // Each frame's bit offset and width are in memory, so a row maps to a
+    // bit of the packed data.
+    const std::string_view packed{
+        reinterpret_cast<const char*>(packedData_), packedDataBytes_};
+    const auto bitOf = [this](uint32_t row) -> uint64_t {
+      const auto frame = frameIndex(row);
+      return bitOffset(frame) +
+          static_cast<uint64_t>(row - frameRowOffset(frame)) *
+          bitWidths_[frame];
+    };
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      if (!this->appendPayloadSpan(
+              packed,
+              bitOf(range.startRow) / 8,
+              bitOf(range.endRow - 1) / 8 + 2 * sizeof(uint64_t) + 1,
+              spans)) {
+        TypedEncodingView<T>::appendReadSpans(ranges, spans);
+        return;
+      }
+    }
+  }
+
   ~FOREncodingView() override {
     this->releaseVectorBuffer(bitOffsets_);
     this->releaseVectorBuffer(references_);

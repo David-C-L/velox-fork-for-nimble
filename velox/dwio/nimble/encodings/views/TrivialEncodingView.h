@@ -107,6 +107,20 @@ class TrivialEncodingView<bool> final : public TypedEncodingView<bool> {
         "Unexpected Trivial bool view end.");
   }
 
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    const std::string_view payload{
+        bitmap_, FixedBitArray::bufferSize(this->rowCount_, 1)};
+    for (const auto& range : ranges) {
+      if (!this->appendPayloadSpan(
+              payload, range.startRow / 8, range.endRow / 8 + 9, spans)) {
+        TypedEncodingView<bool>::appendReadSpans(ranges, spans);
+        return;
+      }
+    }
+  }
+
  private:
   bool readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);

@@ -390,6 +390,8 @@ int runBenchmark() {
             // Set for a span-read mode: the gap below which spans merge.
             std::optional<size_t> spanGap;
             std::vector<std::pair<const char*, size_t>> spans;
+            size_t spanReads = 0;
+            size_t spanBytes = 0;
             const auto gatherOnce = [&] {
               if (reopen) {
                 target->discardAccessStructure();
@@ -398,7 +400,11 @@ int runBenchmark() {
               if (spanGap.has_value()) {
                 spans.clear();
                 target->readSpans(ranges, spans);
-                backing->prefetchSpans(spans, *spanGap);
+                spanReads = backing->prefetchSpans(spans, *spanGap);
+                spanBytes = 0;
+                for (const auto& span : spans) {
+                  spanBytes += span.second;
+                }
               }
               target->skipThenMaterialize(ranges, sink.data());
             };
@@ -474,6 +480,12 @@ int runBenchmark() {
                 writeValidationFailureRow<Elem>(
                     csv, kDriver, ds.name, enc, setCellColumns);
                 continue;
+              }
+              if (spanGap.has_value()) {
+                std::cout << "  [span] " << ds.name << " " << enc.name << " "
+                          << cellName << " spans=" << spans.size()
+                          << " named_bytes=" << spanBytes
+                          << " requests=" << spanReads << "\n";
               }
               const auto timing = summarize(times);
               const auto reads = summarize(readBytes);

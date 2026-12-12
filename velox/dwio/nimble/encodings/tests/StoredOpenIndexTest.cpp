@@ -30,6 +30,7 @@
 #include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
 #include "velox/dwio/nimble/encodings/DeltaEncoding.h"
 #include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
+#include "velox/dwio/nimble/encodings/ForEncoding.h"
 #include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/views/DeltaEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/FrequencyPartitionEncodingView.h"
@@ -694,6 +695,9 @@ TEST_F(StoredOpenIndexTest, readSpansCoverReads) {
       {"BlockBitPacking",
        encodeForced(
            wide, nimble::EncodingType::BlockBitPacking, allTrivial, true),
+       &wide},
+      {"FOR",
+       encodeForced(wide, nimble::EncodingType::FOR, allTrivial, true),
        &wide},
       {"FrequencyPartition",
        encodeForced(

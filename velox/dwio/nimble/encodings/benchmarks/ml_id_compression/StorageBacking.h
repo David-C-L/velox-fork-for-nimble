@@ -142,6 +142,8 @@ class StorageBacking {
   /// contiguous read, and every read is issued before any is waited on
   /// (POSIX_FADV_WILLNEED), so they are in flight together. Returns the
   /// number of reads issued.
+  static constexpr size_t kRequestBytes = 128 * 1024;
+
   size_t prefetchSpans(
       const std::vector<std::pair<const char*, size_t>>& spans,
       size_t gapBytes) const {
@@ -167,12 +169,16 @@ class StorageBacking {
         end = std::max(end, ranges[i].second);
       }
       end = std::min(end, length_);
-      ::posix_fadvise(
-          fd_,
-          static_cast<off_t>(begin),
-          static_cast<off_t>(end - begin),
-          POSIX_FADV_WILLNEED);
-      ++reads;
+      // One request per kRequestBytes: the kernel reads at most its
+      // read-ahead window per request and drops the rest.
+      for (; begin < end; begin += kRequestBytes) {
+        ::posix_fadvise(
+            fd_,
+            static_cast<off_t>(begin),
+            static_cast<off_t>(std::min(kRequestBytes, end - begin)),
+            POSIX_FADV_WILLNEED);
+        ++reads;
+      }
     }
     return reads;
   }
