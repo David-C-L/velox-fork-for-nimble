@@ -74,6 +74,13 @@ DEFINE_string(
     "in aligned blocks of this many bytes before the gather runs. The "
     "fault-driven rows (one page per fault, and the device's read-ahead "
     "window) are always measured.");
+DEFINE_bool(
+    mlidc_storage_open,
+    false,
+    "With --mlidc_storage_dir, rebuild the target's open state (view indexes, "
+    "streams a view decodes on open) from the device inside every timed "
+    "gather, as a reader that opens the column cold; false keeps it in "
+    "memory. Rows carry the suffix +open.");
 DEFINE_int32(
     mlidc_storage_iters,
     3,
@@ -344,7 +351,13 @@ int runBenchmark() {
           }
 
           if (backing.has_value()) {
+            const bool reopen =
+                FLAGS_mlidc_storage_open && target->buildsAccessStructure();
             const auto gatherOnce = [&] {
+              if (reopen) {
+                target->discardAccessStructure();
+                target->buildAccessStructure();
+              }
               target->skipThenMaterialize(ranges, sink.data());
             };
             // The pages this gather touches, from one cold untimed gather
@@ -426,7 +439,9 @@ int runBenchmark() {
                       ? static_cast<double>(trace.selectedRows) /
                           static_cast<double>(timing.median_ns) * 1e3
                       : 0.0);
-              csv.set("storage_mode", mode.name);
+              csv.set(
+                  "storage_mode",
+                  FLAGS_mlidc_storage_open ? mode.name + "+open" : mode.name);
               csv.set("io_bytes", static_cast<int64_t>(mode.ioBytes));
               csv.set("storage_read_bytes", reads.median_ns);
               csv.set("footprint_bytes", static_cast<int64_t>(footprintBytes));
