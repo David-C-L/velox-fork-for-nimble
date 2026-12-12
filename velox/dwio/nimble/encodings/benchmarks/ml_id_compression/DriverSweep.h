@@ -429,6 +429,8 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
   applyReadCostFlags(tuning);
   tuning.rowFrame = FLAGS_mlidc_sis_row_frame;
   applyPlannerFlags(tuning);
+  options.storedOpenIndex = FLAGS_mlidc_sis_stored_open_index;
+  tuning.selector.storedOpenIndex = FLAGS_mlidc_sis_stored_open_index;
   // Admission and the estimate guards decide whether a stream picks
   // SubIntSplit at all, so they stay on the options selection reads.
   options.subIntSplit.admission =

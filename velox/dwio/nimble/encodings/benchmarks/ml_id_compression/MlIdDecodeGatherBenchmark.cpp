@@ -313,6 +313,30 @@ int runBenchmark() {
                     << ": payload under two pages, skipped\n";
           continue;
         }
+        // The open alone, cold: every page evicted, then the open state
+        // rebuilt. Printed, not a CSV row.
+        if (FLAGS_mlidc_storage_open && target->buildsAccessStructure()) {
+          std::vector<int64_t> openTimes;
+          for (int i = 0; i < 5; ++i) {
+            target->discardAccessStructure();
+            backing->advise(MADV_RANDOM);
+            backing->evict();
+            const uint64_t before = StorageBacking::processReadBytes();
+            const auto t0 = std::chrono::steady_clock::now();
+            target->buildAccessStructure();
+            const auto t1 = std::chrono::steady_clock::now();
+            openTimes.push_back(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
+                    .count());
+            if (i == 4) {
+              std::sort(openTimes.begin(), openTimes.end());
+              std::cout << "  [storage-open] " << ds.name << " " << enc.name
+                        << " cold_open_ms=" << openTimes[2] / 1e6
+                        << " read_bytes="
+                        << StorageBacking::processReadBytes() - before << "\n";
+            }
+          }
+        }
       }
 
       for (double sigma : selectivityAxis) {

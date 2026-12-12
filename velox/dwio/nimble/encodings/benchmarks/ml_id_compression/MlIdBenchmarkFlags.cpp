@@ -268,6 +268,15 @@ DEFINE_bool(
     "writes, distinct counts consistent between sample and full scan). Off, "
     "the default, leaves every plan as the library builds it. The cost model "
     "oracle driver applies it to its own selector config and estimates too.");
+DEFINE_bool(
+    mlidc_sis_stored_open_index,
+    false,
+    "Encoding::Options::storedOpenIndex and "
+    "subintsplit::SelectorConfig::storedOpenIndex together: RLE and "
+    "FrequencyPartition streams store an open index (run starts every 64 "
+    "runs, bucket counts every 1024 rows) that their views open from "
+    "without decoding per-run or per-row state, and the split planner prices "
+    "its bytes. Off, the default, leaves encoded bytes unchanged.");
 DEFINE_string(
     mlidc_sis_section_candidates,
     "default",
