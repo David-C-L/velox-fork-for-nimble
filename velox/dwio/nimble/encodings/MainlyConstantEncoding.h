@@ -67,7 +67,53 @@
 
 namespace facebook::nimble {
 
-// Data layout is:
+namespace mainlyconstant {
+
+/// Rows per entry of the stored uncommon counts (see
+/// Encoding::Options::storedOpenIndex); the view's rank block.
+inline constexpr uint32_t kCountBlockRows = 512;
+
+/// Fewest rows for which the counts are written.
+inline constexpr uint32_t kMinRowsForUncommonCounts = 8 * kCountBlockRows;
+
+/// Set in the isCommon size word when the uncommon counts follow the
+/// isCommon stream.
+inline constexpr uint32_t kUncommonCountsFlag = 1u << 31;
+
+/// The streams of a MainlyConstant payload:
+///   4 bytes: isCommon size, kUncommonCountsFlag set if counts follow
+///   isCommon (nested)
+///   with the flag: 4 bytes counts size, then the counts (nested uint32): the
+///     uncommon rows in each kCountBlockRows rows
+///   4 bytes: other values size, other values (nested)
+///   the common value
+struct Payload {
+  std::string_view isCommon;
+  std::string_view uncommonCounts;
+  std::string_view otherValues;
+  const char* commonValue;
+};
+
+inline Payload readPayload(const char* pos) {
+  Payload payload;
+  const uint32_t sizeWord = encoding::readUint32(pos);
+  const uint32_t isCommonSize = sizeWord & ~kUncommonCountsFlag;
+  payload.isCommon = {pos, isCommonSize};
+  pos += isCommonSize;
+  if ((sizeWord & kUncommonCountsFlag) != 0) {
+    const uint32_t countsSize = encoding::readUint32(pos);
+    payload.uncommonCounts = {pos, countsSize};
+    pos += countsSize;
+  }
+  const uint32_t otherValuesSize = encoding::readUint32(pos);
+  payload.otherValues = {pos, otherValuesSize};
+  payload.commonValue = pos + otherValuesSize;
+  return payload;
+}
+
+} // namespace mainlyconstant
+
+// Data layout is (see mainlyconstant::Payload for the stored-index form):
 // EncodingPrefix::kFixedPrefixSize bytes: standard Encoding prefix
 // 4 bytes: num isCommon encoding bytes (X)
 // X bytes: isCommon encoding bytes
@@ -832,12 +878,11 @@ class MainlyConstantEncodingBase
 
     const char* pos = encoded.data() +
         EncodingPrefix::prefixSize(encoded, options.useVarintRowCount);
-    const uint32_t isCommonSize = encoding::readUint32(pos);
-    const std::string_view isCommon{pos, isCommonSize};
-    pos += isCommonSize;
-    const uint32_t otherValuesSize = encoding::readUint32(pos);
-    const std::string_view otherValues{pos, otherValuesSize};
-    pos += otherValuesSize;
+    // A slice is written without the uncommon counts.
+    const auto payload = mainlyconstant::readPayload(pos);
+    const std::string_view isCommon = payload.isCommon;
+    const std::string_view otherValues = payload.otherValues;
+    pos = payload.commonValue;
     const std::string_view commonValue{
         pos, static_cast<size_t>(encoded.data() + encoded.size() - pos)};
 
@@ -997,15 +1042,13 @@ MainlyConstantEncoding<T>::MainlyConstantEncoding(
     std::function<void*(uint32_t)> stringBufferFactory,
     const Encoding::Options& options)
     : MainlyConstantEncodingBase<T>(pool, data, options) {
-  const char* pos = data.data() + this->dataOffset();
-  const uint32_t isCommonBytes = encoding::readUint32(pos);
+  const auto payload =
+      mainlyconstant::readPayload(data.data() + this->dataOffset());
   this->isCommon_ = EncodingFactory().create(
-      *this->pool_, {pos, isCommonBytes}, stringBufferFactory, options);
-  pos += isCommonBytes;
-  const uint32_t otherValuesBytes = encoding::readUint32(pos);
+      *this->pool_, payload.isCommon, stringBufferFactory, options);
   this->otherValues_ = EncodingFactory().create(
-      *this->pool_, {pos, otherValuesBytes}, stringBufferFactory, options);
-  pos += otherValuesBytes;
+      *this->pool_, payload.otherValues, stringBufferFactory, options);
+  const char* pos = payload.commonValue;
   this->commonValue_ = encoding::read<physicalType>(pos);
   NIMBLE_CHECK(
       pos == data.data() + data.size(),
@@ -1043,8 +1086,33 @@ std::string_view MainlyConstantEncoding<T>::encode(
       MainlyConstantEncodingBase<T>::encodeOtherValues(
           selection, childStreams.otherValues, scopedBuffer.get(), options);
 
+  // The uncommon rows per block of rows, from which a view has every block's
+  // rank without decoding the isCommon flags before it.
+  std::string_view serializedUncommonCounts;
+  const bool storeUncommonCounts = options.storedOpenIndex &&
+      entryCount >= mainlyconstant::kMinRowsForUncommonCounts;
+  if (storeUncommonCounts) {
+    Vector<uint32_t> counts(pool);
+    counts.resize(
+        (entryCount + mainlyconstant::kCountBlockRows - 1) /
+        mainlyconstant::kCountBlockRows);
+    std::fill(counts.begin(), counts.end(), 0);
+    for (uint32_t row = 0; row < entryCount; ++row) {
+      counts[row / mainlyconstant::kCountBlockRows] +=
+          !childStreams.isCommon[row];
+    }
+    serializedUncommonCounts = selection.template encodeNested<uint32_t>(
+        EncodingIdentifiers::MainlyConstant::UncommonCounts,
+        counts,
+        scopedBuffer.get(),
+        options);
+  }
+  NIMBLE_CHECK_LT(
+      serializedIsCommon.size(), mainlyconstant::kUncommonCountsFlag);
+
   uint32_t encodingSize = Encoding::serializePrefixSize(entryCount, useVarint) +
-      8 + serializedIsCommon.size() + serializedOtherValues.size();
+      8 + serializedIsCommon.size() + serializedOtherValues.size() +
+      (storeUncommonCounts ? 4 + serializedUncommonCounts.size() : 0);
   if constexpr (isNumericType<physicalType>()) {
     encodingSize += sizeof(physicalType);
   } else {
@@ -1059,7 +1127,16 @@ std::string_view MainlyConstantEncoding<T>::encode(
       useVarint,
       pos);
   // TODO: Reorder these so that metadata is at the beginning.
-  encoding::writeString(serializedIsCommon, pos);
+  if (storeUncommonCounts) {
+    encoding::writeUint32(
+        static_cast<uint32_t>(serializedIsCommon.size()) |
+            mainlyconstant::kUncommonCountsFlag,
+        pos);
+    encoding::writeBytes(serializedIsCommon, pos);
+    encoding::writeString(serializedUncommonCounts, pos);
+  } else {
+    encoding::writeString(serializedIsCommon, pos);
+  }
   encoding::writeString(serializedOtherValues, pos);
   encoding::write<physicalType>(commonValue, pos);
   NIMBLE_DCHECK_EQ(pos - reserved, encodingSize, "Encoding size mismatch.");

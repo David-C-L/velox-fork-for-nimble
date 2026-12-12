@@ -45,6 +45,26 @@ class FixedBitWidthEncodingView final : public TypedEncodingView<T> {
         DataType::Undefined,
         {pos, static_cast<size_t>(data.data() + data.size() - pos)});
     fixedBitArray_ = FixedBitArray{payload, static_cast<int>(bitWidth_)};
+    payload_ = payload;
+  }
+
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    // Rows map to bits directly; a word of slack covers unaligned loads.
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0 || bitWidth_ == 0) {
+        continue;
+      }
+      if (!this->appendPayloadSpan(
+              payload_,
+              static_cast<uint64_t>(range.startRow) * bitWidth_ / 8,
+              (static_cast<uint64_t>(range.endRow) * bitWidth_ + 7) / 8 + 8,
+              spans)) {
+        TypedEncodingView<T>::appendReadSpans(ranges, spans);
+        return;
+      }
+    }
   }
 
  private:
@@ -67,6 +87,7 @@ class FixedBitWidthEncodingView final : public TypedEncodingView<T> {
 
   physicalType baseline_;
   uint32_t bitWidth_;
+  std::string_view payload_;
   FixedBitArray fixedBitArray_{};
 };
 

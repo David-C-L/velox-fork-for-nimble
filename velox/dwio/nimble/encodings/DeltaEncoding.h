@@ -55,7 +55,68 @@
 
 namespace facebook::nimble {
 
-// Data layout is:
+namespace delta {
+
+/// Rows per stored checkpoint (see Encoding::Options::storedOpenIndex): a
+/// view decodes at most this many deltas for a row.
+inline constexpr uint32_t kCheckpointStride = 64;
+
+/// Fewest rows for which checkpoints are written.
+inline constexpr uint32_t kMinRowsForCheckpoints = 4096;
+
+/// Set in the first size word when checkpoints precede the deltas.
+inline constexpr uint32_t kCheckpointsFlag = 1u << 31;
+
+/// The streams of a Delta payload:
+///   4 bytes: deltas size, kCheckpointsFlag set if checkpoints are stored
+///   4 bytes: restatements size
+///   with the flag: 4 bytes checkpoint values size, 4 bytes checkpoint
+///     restatements size, then the two streams (nested): for every
+///     kCheckpointStride-th row its value and the restatements up to and
+///     including it, each stored as the difference from the checkpoint before
+///   deltas, restatements, is-restatement flags (to the end)
+struct Payload {
+  std::string_view checkpointValues;
+  std::string_view checkpointRestatements;
+  std::string_view deltas;
+  std::string_view restatements;
+  std::string_view isRestatements;
+};
+
+inline Payload readPayload(const char* pos, const char* end) {
+  Payload payload;
+  const uint32_t sizeWord = encoding::readUint32(pos);
+  const uint32_t deltasSize = sizeWord & ~kCheckpointsFlag;
+  const uint32_t restatementsSize = encoding::readUint32(pos);
+  if ((sizeWord & kCheckpointsFlag) != 0) {
+    const uint32_t valuesSize = encoding::readUint32(pos);
+    const uint32_t countsSize = encoding::readUint32(pos);
+    payload.checkpointValues = {pos, valuesSize};
+    pos += valuesSize;
+    payload.checkpointRestatements = {pos, countsSize};
+    pos += countsSize;
+  }
+  payload.deltas = {pos, deltasSize};
+  pos += deltasSize;
+  payload.restatements = {pos, restatementsSize};
+  pos += restatementsSize;
+  payload.isRestatements = {pos, static_cast<size_t>(end - pos)};
+  return payload;
+}
+
+/// Whether the Delta stream `stream` stores checkpoints.
+inline bool hasCheckpoints(std::string_view stream, bool useVarintRowCount) {
+  const auto prefixSize = EncodingPrefix::prefixSize(stream, useVarintRowCount);
+  if (stream.size() < prefixSize + sizeof(uint32_t)) {
+    return false;
+  }
+  const char* pos = stream.data() + prefixSize;
+  return (encoding::readUint32(pos) & kCheckpointsFlag) != 0;
+}
+
+} // namespace delta
+
+// Data layout is (see delta::Payload for the stored-index form):
 // EncodingPrefix::kFixedPrefixSize bytes: standard Encoding prefix
 // 4 bytes: restatement relative offset (X)
 // 4 bytes: is-restatement relative offset (Y)
@@ -182,20 +243,14 @@ DeltaEncoding<T>::DeltaEncoding(
     : TypedEncoding<T, physicalType>(pool, data, options),
       deltasBuffer_(this->template getVectorBuffer<physicalType>()),
       restatementsBuffer_(this->template getVectorBuffer<physicalType>()) {
-  auto pos = data.data() + this->dataOffset();
-  const uint32_t restatementsOffset = encoding::readUint32(pos);
-  const uint32_t isRestatementsOffset = encoding::readUint32(pos);
+  const auto payload = delta::readPayload(
+      data.data() + this->dataOffset(), data.data() + data.size());
   deltas_ = EncodingFactory().create(
-      pool, {pos, restatementsOffset}, stringBufferFactory, options);
-  pos += restatementsOffset;
+      pool, payload.deltas, stringBufferFactory, options);
   restatements_ = EncodingFactory().create(
-      pool, {pos, isRestatementsOffset}, stringBufferFactory, options);
-  pos += isRestatementsOffset;
+      pool, payload.restatements, stringBufferFactory, options);
   isRestatements_ = EncodingFactory().create(
-      pool,
-      {pos, static_cast<size_t>(data.data() + data.size() - pos)},
-      std::move(stringBufferFactory),
-      options);
+      pool, payload.isRestatements, std::move(stringBufferFactory), options);
 }
 
 template <typename T>
@@ -404,8 +459,54 @@ std::string_view DeltaEncoding<T>::encode(
           tempBuffer.get(),
           options);
 
+  // Checkpoints: every kCheckpointStride-th row's value and the restatements
+  // up to it, so a view decodes a row from the checkpoint before it.
+  std::string_view serializedCheckpointValues;
+  std::string_view serializedCheckpointRestatements;
+  constexpr bool kCheckpointable = std::is_integral_v<physicalType> &&
+      !std::is_same_v<physicalType, bool>;
+  const bool storeCheckpoints = kCheckpointable && options.storedOpenIndex &&
+      rowCount >= delta::kMinRowsForCheckpoints;
+  if constexpr (kCheckpointable) {
+   if (storeCheckpoints) {
+    using Unsigned = std::make_unsigned_t<physicalType>;
+    Vector<physicalType> checkpointValues(&buffer.getMemoryPool());
+    Vector<uint32_t> checkpointRestatements(&buffer.getMemoryPool());
+    Unsigned previousValue = 0;
+    uint32_t restatementCount = 0;
+    uint32_t previousCount = 0;
+    for (uint32_t row = 0; row < rowCount; ++row) {
+      restatementCount += isRestatements[row];
+      if (row % delta::kCheckpointStride == 0) {
+        const auto value = static_cast<Unsigned>(values[row]);
+        checkpointValues.emplace_back(
+            static_cast<physicalType>(static_cast<Unsigned>(value - previousValue)));
+        checkpointRestatements.emplace_back(restatementCount - previousCount);
+        previousValue = value;
+        previousCount = restatementCount;
+      }
+    }
+    serializedCheckpointValues = selection.template encodeNested<physicalType>(
+        EncodingIdentifiers::Delta::CheckpointValues,
+        checkpointValues,
+        tempBuffer.get(),
+        options);
+    serializedCheckpointRestatements =
+        selection.template encodeNested<uint32_t>(
+            EncodingIdentifiers::Delta::CheckpointRestatements,
+            checkpointRestatements,
+            tempBuffer.get(),
+            options);
+   }
+  }
+  NIMBLE_CHECK_LT(serializedDeltas.size(), delta::kCheckpointsFlag);
+
   const uint32_t encodingSize =
       Encoding::serializePrefixSize(rowCount, useVarint) + 8 +
+      (storeCheckpoints
+           ? 8 + static_cast<uint32_t>(serializedCheckpointValues.size()) +
+               static_cast<uint32_t>(serializedCheckpointRestatements.size())
+           : 0) +
       static_cast<uint32_t>(serializedDeltas.size()) +
       static_cast<uint32_t>(serializedRestatements.size()) +
       static_cast<uint32_t>(serializedIsRestatements.size());
@@ -421,9 +522,20 @@ std::string_view DeltaEncoding<T>::encode(
   // X bytes: delta encoding bytes
   // Y bytes: restatement encoding bytes
   // Z bytes: is-restatement encoding bytes
-  encoding::writeUint32(static_cast<uint32_t>(serializedDeltas.size()), pos);
+  encoding::writeUint32(
+      static_cast<uint32_t>(serializedDeltas.size()) |
+          (storeCheckpoints ? delta::kCheckpointsFlag : 0),
+      pos);
   encoding::writeUint32(
       static_cast<uint32_t>(serializedRestatements.size()), pos);
+  if (storeCheckpoints) {
+    encoding::writeUint32(
+        static_cast<uint32_t>(serializedCheckpointValues.size()), pos);
+    encoding::writeUint32(
+        static_cast<uint32_t>(serializedCheckpointRestatements.size()), pos);
+    encoding::writeBytes(serializedCheckpointValues, pos);
+    encoding::writeBytes(serializedCheckpointRestatements, pos);
+  }
   encoding::writeBytes(serializedDeltas, pos);
   encoding::writeBytes(serializedRestatements, pos);
   encoding::writeBytes(serializedIsRestatements, pos);

@@ -171,6 +171,52 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     return lazy_;
   }
 
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    if (!lazy_) {
+      TypedEncodingView<T>::appendReadSpans(ranges, spans);
+      return;
+    }
+    // The tag-group counts give every bucket's ranks at the groups a range
+    // needs: the tags of those groups, and each bucket's rows between the
+    // ranks, are what the read loads.
+    std::vector<RowRange> tagRanges;
+    std::array<std::vector<RowRange>, kMaxBuckets> bucketRanges;
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      const uint32_t first = range.startRow / kGroupRows;
+      const uint32_t last = (range.endRow - 1) / kGroupRows;
+      detail::appendMerged(
+          tagRanges,
+          first * kGroupRows,
+          std::min(this->rowCount_, (last + 1) * kGroupRows));
+      for (uint32_t bucket = 0; bucket <= numTiers_; ++bucket) {
+        detail::appendMerged(
+            bucketRanges[bucket],
+            groupRanks_[first][bucket],
+            groupRanks_[last + 1][bucket]);
+      }
+    }
+    tags_->appendReadSpans(tagRanges, spans);
+    for (uint32_t tier = 0; tier < numTiers_; ++tier) {
+      const auto& info = tiers_[tier];
+      if (info.keys == nullptr || bucketRanges[tier].empty()) {
+        continue;
+      }
+      info.keys->appendReadSpans(bucketRanges[tier], spans);
+      if (info.resolved.empty()) {
+        const RowRange whole{0, info.dictionary->rowCount()};
+        info.dictionary->appendReadSpans({&whole, 1}, spans);
+      }
+    }
+    if (fallback_ != nullptr && !bucketRanges[numTiers_].empty()) {
+      fallback_->appendReadSpans(bucketRanges[numTiers_], spans);
+    }
+  }
+
   ~FrequencyPartitionEncodingView() override {
     this->releaseVectorBuffer(blocks_);
   }

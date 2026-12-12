@@ -414,6 +414,26 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
     }
   }
 
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    // Every section is read at the same rows, except a permuted one, whose
+    // rows are scattered and so all of it.
+    for (const auto& section : sections_) {
+      const bool permuted = section.transform != nullptr &&
+          section.transform->positionMapping() ==
+              subintsplit::PositionMapping::Permuted;
+      if (permuted) {
+        if (!ranges.empty()) {
+          const RowRange whole{0, section.view->rowCount()};
+          section.view->appendReadSpans({&whole, 1}, spans);
+        }
+      } else {
+        section.view->appendReadSpans(ranges, spans);
+      }
+    }
+  }
+
   void willRead(uint32_t rows) const final {
     for (const auto& section : sections_) {
       section.view->willRead(rows);

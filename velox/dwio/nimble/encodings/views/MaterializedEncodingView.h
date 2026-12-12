@@ -19,6 +19,7 @@
 #include <memory>
 
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/DeltaEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
 
@@ -78,7 +79,11 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingViewOrMaterialized(
     std::string_view stream,
     velox::memory::MemoryPool* pool,
     const Encoding::Options& options) {
-  if (supportsEncodingView(EncodingPrefix::encodingType(stream))) {
+  // A Delta stream has a view only when it stores checkpoints.
+  const auto encodingType = EncodingPrefix::encodingType(stream);
+  if (supportsEncodingView(encodingType) ||
+      (encodingType == EncodingType::Delta &&
+       delta::hasCheckpoints(stream, options.useVarintRowCount))) {
     try {
       return createTypedEncodingView<T>(stream, pool, options);
     } catch (const NimbleException&) {

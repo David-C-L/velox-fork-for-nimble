@@ -32,6 +32,9 @@ struct EncodingIdentifiers {
   struct MainlyConstant {
     static constexpr NestedEncodingIdentifier IsCommon = 0;
     static constexpr NestedEncodingIdentifier OtherValues = 1;
+    // Uncommon rows per mainlyconstant::kCountBlockRows rows; only written
+    // under Encoding::Options::storedOpenIndex.
+    static constexpr NestedEncodingIdentifier UncommonCounts = 2;
   };
 
   struct Nullable {
@@ -63,6 +66,10 @@ struct EncodingIdentifiers {
     static constexpr NestedEncodingIdentifier Deltas = 0;
     static constexpr NestedEncodingIdentifier Restatements = 1;
     static constexpr NestedEncodingIdentifier IsRestatements = 2;
+    // The value and the restatement count at every delta::kCheckpointStride
+    // rows; only written under Encoding::Options::storedOpenIndex.
+    static constexpr NestedEncodingIdentifier CheckpointValues = 3;
+    static constexpr NestedEncodingIdentifier CheckpointRestatements = 4;
   };
 
   struct ALP {

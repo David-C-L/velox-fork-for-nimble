@@ -23,6 +23,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
@@ -36,8 +37,44 @@
 
 namespace facebook::nimble {
 
+namespace detail {
+
+/// Appends rows [begin, end) to an ascending range list, extending the last
+/// range when the new one touches or overlaps it.
+inline void
+appendMerged(std::vector<RowRange>& ranges, uint32_t begin, uint32_t end) {
+  if (begin >= end) {
+    return;
+  }
+  if (!ranges.empty() && begin <= ranges.back().endRow) {
+    ranges.back().endRow = std::max(ranges.back().endRow, end);
+    return;
+  }
+  ranges.emplace_back(begin, end);
+}
+
+} // namespace detail
+
 class EncodingView {
  public:
+  /// A byte range of an encoded stream.
+  struct ByteSpan {
+    const char* data;
+    size_t size;
+  };
+
+  /// Appends the byte ranges of the encoded stream that a read of `ranges`
+  /// (ascending and disjoint) loads, computed from the view's open state
+  /// without decoding, so a reader on storage can request them before the
+  /// read. May overestimate; a view that cannot tell names its whole stream,
+  /// which is the default.
+  virtual void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<ByteSpan>& spans) const {
+    if (!ranges.empty()) {
+      spans.push_back({data_.data(), data_.size()});
+    }
+  }
   EncodingView(const EncodingView&) = delete;
   EncodingView& operator=(const EncodingView&) = delete;
   EncodingView(EncodingView&&) = delete;
@@ -75,6 +112,28 @@ class EncodingView {
   /// does. A view whose one-pass decode beats its per-row path on a read
   /// that long may decode once here; reads are correct without the hint.
   virtual void willRead(uint32_t /*rows*/) const {}
+
+ protected:
+  // Appends bytes [begin, end) of `payload` (clamped to it) when the payload
+  // lies in the encoded stream; false when it does not, as a decompressed
+  // payload does not.
+  bool appendPayloadSpan(
+      std::string_view payload,
+      uint64_t begin,
+      uint64_t end,
+      std::vector<ByteSpan>& spans) const {
+    if (payload.data() < data_.data() ||
+        payload.data() + payload.size() > data_.data() + data_.size()) {
+      return false;
+    }
+    end = std::min<uint64_t>(end, payload.size());
+    if (begin < end) {
+      spans.push_back({payload.data() + begin, end - begin});
+    }
+    return true;
+  }
+
+ public:
 
   /// Returns the number of rows in the encoded stream.
   uint32_t rowCount() const {

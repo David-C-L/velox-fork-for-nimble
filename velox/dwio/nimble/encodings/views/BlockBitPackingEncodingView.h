@@ -123,6 +123,37 @@ class BlockBitPackingEncodingView final : public TypedEncodingView<T> {
     }
 #endif
     packedData_ = packedData.data();
+    packedSize_ = packedData.size();
+  }
+
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    // Each block's packed offset and width are in memory, so a row maps to a
+    // byte of its block.
+    const std::string_view packed{packedData_, packedSize_};
+    const auto byteOf = [this](uint32_t row, bool roundUp) -> uint64_t {
+      const uint32_t index = row < firstBlockRows_
+          ? 0
+          : 1 + (row - firstBlockRows_) / blockSize_;
+      const auto& block = blocks_[index];
+      const uint64_t bits =
+          static_cast<uint64_t>(row - blockRowOffsets_[index]) * block.bitWidth;
+      return block.offset + (roundUp ? (bits + 7) / 8 + 8 : bits / 8);
+    };
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      if (!this->appendPayloadSpan(
+              packed,
+              byteOf(range.startRow, false),
+              byteOf(range.endRow - 1, true) + 8,
+              spans)) {
+        TypedEncodingView<T>::appendReadSpans(ranges, spans);
+        return;
+      }
+    }
   }
 
   ~BlockBitPackingEncodingView() override {
@@ -309,6 +340,7 @@ class BlockBitPackingEncodingView final : public TypedEncodingView<T> {
   Vector<BlockMeta> blocks_;
   Vector<uint32_t> blockRowOffsets_;
   const char* packedData_{nullptr};
+  size_t packedSize_{0};
   uint16_t blockSize_{0};
   uint16_t numBlocks_{0};
   uint32_t firstBlockRows_{0};

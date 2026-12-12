@@ -27,7 +27,13 @@
 #include "velox/dwio/nimble/encodings/SubIntSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/encodings/subintsplit/CostModel.h"
+#include "velox/dwio/nimble/encodings/BlockBitPackingEncoding.h"
+#include "velox/dwio/nimble/encodings/DeltaEncoding.h"
+#include "velox/dwio/nimble/encodings/FixedBitWidthEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
+#include "velox/dwio/nimble/encodings/views/DeltaEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/FrequencyPartitionEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/MainlyConstantEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/RLEEncodingView.h"
 
 using namespace facebook;
@@ -119,6 +125,87 @@ class StoredOpenIndexTest : public nimble::test::EncodingViewTest {
         *buffer_,
         options);
   }
+
+  // Encodes `values` as `root`, with `choice` deciding every nested stream.
+  template <typename T>
+  std::string_view encodeForced(
+      const nimble::Vector<T>& values,
+      nimble::EncodingType root,
+      NestedChoice choice,
+      bool storedOpenIndex) {
+    auto policy = std::make_unique<ForcedPolicy<T>>(root, std::move(choice));
+    return nimble::EncodingFactory::encode<T>(
+        std::move(policy),
+        std::span<const T>{values.data(), values.size()},
+        *buffer_,
+        rleOptions(storedOpenIndex));
+  }
+
+  static nimble::EncodingType
+  allTrivial(nimble::EncodingType, nimble::NestedEncodingIdentifier) {
+    return nimble::EncodingType::Trivial;
+  }
+
+  // Range lists that start, end and straddle multiples of `stride`.
+  static std::vector<std::vector<std::pair<uint32_t, uint32_t>>> boundaryLists(
+      uint32_t rowCount,
+      uint32_t stride) {
+    std::vector<std::pair<uint32_t, uint32_t>> straddling;
+    std::vector<std::pair<uint32_t, uint32_t>> sparse;
+    for (uint32_t at = stride; at + 3 < rowCount; at += stride) {
+      straddling.emplace_back(at - 2, 4);
+      if ((at / stride) % 7 == 3) {
+        sparse.emplace_back(at, 1);
+      }
+    }
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> lists{
+        straddling, sparse, {{0, 1}, {rowCount - 1, 1}}, {{0, rowCount}}};
+    if (rowCount > 6 * stride + 700) {
+      lists.push_back(
+          {{1, 2}, {3 * stride - 1, 2 * stride + 600}, {rowCount - 5, 5}});
+    }
+    return lists;
+  }
+
+  // Opens a view over a private copy of `serialized`, overwrites every byte
+  // the view does not name for `ranges`, and reads them: the spans a view
+  // reports must hold everything the read loads.
+  template <typename T>
+  void expectSpansCoverRead(
+      std::string_view serialized,
+      const nimble::Vector<T>& values,
+      const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+    std::string copy{serialized};
+    const auto options = rleOptions(true);
+    auto view = nimble::detail::createTypedEncodingViewOrMaterialized<T>(
+        copy, pool_.get(), options);
+    ASSERT_NE(view, nullptr);
+    std::vector<nimble::RowRange> rowRanges;
+    for (const auto& [offset, length] : ranges) {
+      rowRanges.emplace_back(offset, offset + length);
+    }
+    std::vector<nimble::EncodingView::ByteSpan> spans;
+    view->appendReadSpans(rowRanges, spans);
+    std::vector<bool> keep(copy.size(), false);
+    for (const auto& span : spans) {
+      ASSERT_GE(span.data, copy.data());
+      ASSERT_LE(span.data + span.size, copy.data() + copy.size());
+      std::fill_n(keep.begin() + (span.data - copy.data()), span.size, true);
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < copy.size(); ++i) {
+      if (keep[i]) {
+        ++kept;
+      } else {
+        copy[i] = static_cast<char>(copy[i] ^ 0x5a);
+      }
+    }
+    lastKeptBytes_ = kept;
+    nimble::test::expectRangeListRead(
+        *view, std::span<const T>{values.data(), values.size()}, ranges);
+  }
+
+  size_t lastKeptBytes_{0};
 
   static nimble::Encoding::Options rleOptions(bool storedOpenIndex) {
     nimble::Encoding::Options options;
@@ -424,6 +511,242 @@ TEST_F(StoredOpenIndexTest, frequencyPartitionReadsFromColdGroups) {
       expectValues(*view, values, 0, rowCount);
     }
   }
+}
+
+TEST_F(StoredOpenIndexTest, mainlyConstantReadsFromColdBlocks) {
+  std::mt19937 rng{21};
+  for (const uint32_t rowCount : {4'096u, 5'000u, 70'001u}) {
+    nimble::Vector<uint32_t> values{pool_.get()};
+    for (uint32_t row = 0; row < rowCount; ++row) {
+      values.push_back(rng() % 10 < 8 ? 7 : rng() % 1000);
+    }
+    for (const auto isCommon :
+         {nimble::EncodingType::Trivial,
+          nimble::EncodingType::SparseBool,
+          nimble::EncodingType::RLE}) {
+      SCOPED_TRACE(
+          fmt::format("rows={} isCommon={}", rowCount, toString(isCommon)));
+      const auto choice = [isCommon](
+                              nimble::EncodingType parent,
+                              nimble::NestedEncodingIdentifier identifier) {
+        return parent == nimble::EncodingType::MainlyConstant &&
+                identifier ==
+                    nimble::EncodingIdentifiers::MainlyConstant::IsCommon
+            ? isCommon
+            : nimble::EncodingType::Trivial;
+      };
+      const auto serialized = encodeForced(
+          values, nimble::EncodingType::MainlyConstant, choice, true);
+      const auto options = rleOptions(true);
+      {
+        auto encoding = nimble::EncodingFactory().create(
+            *pool_, serialized, nullptr, options);
+        std::vector<uint32_t> decoded(rowCount);
+        encoding->materialize(rowCount, decoded.data());
+        ASSERT_TRUE(
+            std::equal(decoded.begin(), decoded.end(), values.begin()));
+      }
+      for (const auto& list : boundaryLists(rowCount, 512)) {
+        auto view =
+            nimble::createEncodingView(serialized, pool_.get(), options);
+        auto* typed = dynamic_cast<
+            nimble::MainlyConstantEncodingView<uint32_t>*>(view.get());
+        ASSERT_NE(typed, nullptr);
+        EXPECT_TRUE(typed->opensLazily());
+        nimble::test::expectRangeListRead(
+            *view,
+            std::span<const uint32_t>{values.data(), values.size()},
+            list);
+        expectSpansCoverRead(serialized, values, list);
+      }
+      auto view = nimble::createEncodingView(serialized, pool_.get(), options);
+      for (uint32_t row = rowCount; row-- > 0;) {
+        if (row % 512 <= 1 || row % 512 == 511 || row % 89 == 0) {
+          uint32_t value;
+          view->readAt(row, &value);
+          ASSERT_EQ(value, values[row]) << "row " << row;
+        }
+      }
+    }
+    const auto off = encodeForced(
+        values, nimble::EncodingType::MainlyConstant, allTrivial, false);
+    nimble::Encoding::Options defaults;
+    defaults.frequencyPartitionIndex = rleOptions(false).frequencyPartitionIndex;
+    auto view = nimble::createEncodingView(off, pool_.get(), defaults);
+    EXPECT_FALSE(
+        dynamic_cast<nimble::MainlyConstantEncodingView<uint32_t>&>(*view)
+            .opensLazily());
+    EXPECT_LT(
+        off.size(),
+        encodeForced(
+            values, nimble::EncodingType::MainlyConstant, allTrivial, true)
+            .size());
+  }
+}
+
+TEST_F(StoredOpenIndexTest, deltaReadsFromCheckpoints) {
+  std::mt19937_64 rng{22};
+  for (const uint32_t rowCount : {4'096u, 4'097u, 100'003u}) {
+    for (const uint32_t dropEvery : {0u, 1'000u, 7u}) {
+      SCOPED_TRACE(fmt::format("rows={} dropEvery={}", rowCount, dropEvery));
+      nimble::Vector<uint64_t> values{pool_.get()};
+      uint64_t value = 1'000'000;
+      for (uint32_t row = 0; row < rowCount; ++row) {
+        if (dropEvery != 0 && rng() % dropEvery == 0) {
+          value -= std::min<uint64_t>(value, rng() % 5'000);
+        } else {
+          value += rng() % 300;
+        }
+        values.push_back(value);
+      }
+      const auto serialized =
+          encodeForced(values, nimble::EncodingType::Delta, allTrivial, true);
+      const auto options = rleOptions(true);
+      ASSERT_TRUE(nimble::delta::hasCheckpoints(serialized, false));
+      {
+        auto encoding = nimble::EncodingFactory().create(
+            *pool_, serialized, nullptr, options);
+        std::vector<uint64_t> decoded(rowCount);
+        encoding->materialize(rowCount, decoded.data());
+        ASSERT_TRUE(
+            std::equal(decoded.begin(), decoded.end(), values.begin()));
+      }
+      for (const auto& list : boundaryLists(rowCount, 64)) {
+        auto view =
+            nimble::detail::createTypedEncodingViewOrMaterialized<uint64_t>(
+                serialized, pool_.get(), options);
+        ASSERT_NE(
+            dynamic_cast<nimble::DeltaEncodingView<uint64_t>*>(view.get()),
+            nullptr);
+        nimble::test::expectRangeListRead(
+            *view,
+            std::span<const uint64_t>{values.data(), values.size()},
+            list);
+        expectSpansCoverRead(serialized, values, list);
+      }
+      const auto off =
+          encodeForced(values, nimble::EncodingType::Delta, allTrivial, false);
+      EXPECT_FALSE(nimble::delta::hasCheckpoints(off, false));
+      EXPECT_LT(off.size(), serialized.size());
+    }
+  }
+  // Run values of an RLE stream are read through the checkpoints.
+  nimble::Vector<uint64_t> column{pool_.get()};
+  uint64_t value = 5;
+  for (uint32_t run = 0; run < 30'000; ++run) {
+    value += 1 + rng() % 50;
+    for (uint32_t i = 1 + rng() % 3; i > 0; --i) {
+      column.push_back(value);
+    }
+  }
+  const auto choice = [](nimble::EncodingType parent,
+                         nimble::NestedEncodingIdentifier identifier) {
+    return parent == nimble::EncodingType::RLE &&
+            identifier == nimble::EncodingIdentifiers::RunLength::RunValues
+        ? nimble::EncodingType::Delta
+        : nimble::EncodingType::Trivial;
+  };
+  const auto serialized =
+      encodeForced(column, nimble::EncodingType::RLE, choice, true);
+  for (const auto& list :
+       boundaryLists(static_cast<uint32_t>(column.size()), 128)) {
+    auto view =
+        nimble::createEncodingView(serialized, pool_.get(), rleOptions(true));
+    nimble::test::expectRangeListRead(
+        *view, std::span<const uint64_t>{column.data(), column.size()}, list);
+    expectSpansCoverRead(serialized, column, list);
+  }
+}
+
+// A view names the bytes a read loads; a sparse read must be served from
+// those bytes alone and must name far fewer than the stream holds.
+TEST_F(StoredOpenIndexTest, readSpansCoverReads) {
+  constexpr uint32_t kRows = 200'000;
+  std::mt19937_64 rng{23};
+  nimble::Vector<uint32_t> skewed{pool_.get()};
+  nimble::Vector<uint32_t> wide{pool_.get()};
+  for (uint32_t row = 0; row < kRows; ++row) {
+    const uint32_t draw = rng() % 1000;
+    skewed.push_back(draw < 600 ? draw % 2 : draw < 900 ? draw % 14 : draw);
+    wide.push_back(static_cast<uint32_t>(rng() % (1u << (10 + row / 20'000))));
+  }
+  const auto runColumn = runs<uint32_t>(kRows, 5, 24);
+  const auto lengthsAsFp = [](nimble::EncodingType parent,
+                              nimble::NestedEncodingIdentifier identifier) {
+    return parent == nimble::EncodingType::RLE &&
+            identifier == nimble::EncodingIdentifiers::RunLength::RunLengths
+        ? nimble::EncodingType::FrequencyPartition
+        : nimble::EncodingType::Trivial;
+  };
+  struct Case {
+    const char* name;
+    std::string_view serialized;
+    const nimble::Vector<uint32_t>* values;
+  };
+  const std::vector<Case> cases{
+      {"FixedBitWidth",
+       encodeForced(
+           wide, nimble::EncodingType::FixedBitWidth, allTrivial, true),
+       &wide},
+      {"Trivial",
+       encodeForced(wide, nimble::EncodingType::Trivial, allTrivial, true),
+       &wide},
+      {"BlockBitPacking",
+       encodeForced(
+           wide, nimble::EncodingType::BlockBitPacking, allTrivial, true),
+       &wide},
+      {"FrequencyPartition",
+       encodeForced(
+           skewed, nimble::EncodingType::FrequencyPartition, allTrivial, true),
+       &skewed},
+      {"RLE",
+       encodeForced(runColumn, nimble::EncodingType::RLE, lengthsAsFp, true),
+       &runColumn},
+      {"Dictionary",
+       encodeForced(
+           skewed, nimble::EncodingType::Dictionary, allTrivial, true),
+       &skewed},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    for (const auto& list : boundaryLists(kRows, 1'024)) {
+      expectSpansCoverRead(testCase.serialized, *testCase.values, list);
+    }
+    // 40 rows out of 200,000.
+    expectSpansCoverRead(
+        testCase.serialized,
+        *testCase.values,
+        {{5'000, 10}, {77'777, 10}, {150'001, 10}, {199'990, 10}});
+    EXPECT_LT(lastKeptBytes_, testCase.serialized.size() / 8);
+  }
+
+  // A whole column, with real nested selection.
+  nimble::Vector<uint64_t> column{pool_.get()};
+  uint64_t high = 0;
+  for (uint32_t row = 0; row < kRows; ++row) {
+    high += rng() % 5 == 0;
+    const uint64_t draw = rng() % 1000;
+    const uint64_t middle = draw < 700 ? draw % 2 : draw < 950 ? draw % 9 : draw;
+    column.push_back((high << 40) | (middle << 20) | (rng() & 0xfff));
+  }
+  nimble::Encoding::Options options = rleOptions(true);
+  auto tuning = nimble::subintsplit::kDefaultTuningConfig;
+  tuning.selector.storedOpenIndex = true;
+  const auto serialized = nimble::test::
+      Encoder<nimble::SubIntSplitEncoding<uint64_t>>::encodeWithTuning(
+          *buffer_,
+          column,
+          tuning,
+          nimble::CompressionType::Uncompressed,
+          options,
+          /*realNestedSelection=*/true);
+  for (const auto& list : boundaryLists(kRows, 1'024)) {
+    expectSpansCoverRead(serialized, column, list);
+  }
+  // No bound on the bytes named here: a section whose encoding cannot name
+  // its bytes names all of them.
+  expectSpansCoverRead(
+      serialized, column, {{5'000, 10}, {77'777, 10}, {199'990, 10}});
 }
 
 TEST_F(StoredOpenIndexTest, subIntSplitRoundTrips) {

@@ -88,6 +88,29 @@ class RLEEncodingView final : public TypedEncodingView<T> {
     return lazy_;
   }
 
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    if (!lazy_) {
+      TypedEncodingView<T>::appendReadSpans(ranges, spans);
+      return;
+    }
+    // The run-start directory names the groups of runs a range needs; the
+    // lengths and values of those runs are what the read loads.
+    std::vector<RowRange> runRanges;
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      detail::appendMerged(
+          runRanges,
+          groupOf(range.startRow) * kGroupRuns,
+          std::min(runCount_, (groupOf(range.endRow - 1) + 1) * kGroupRuns));
+    }
+    lengths_->appendReadSpans(runRanges, spans);
+    values_->appendReadSpans(runRanges, spans);
+  }
+
  private:
   // --- Open from a stored run-start directory ---
   //

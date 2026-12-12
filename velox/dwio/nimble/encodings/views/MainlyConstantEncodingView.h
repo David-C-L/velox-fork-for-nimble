@@ -17,9 +17,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 #include "velox/dwio/nimble/common/Vector.h"
+#include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/views/EncodingViewFactory.h"
@@ -48,22 +52,59 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
         uncommon_{this->template getVectorBuffer<uint64_t>()},
         blockRanks_{this->template getVectorBuffer<uint32_t>()} {
     NIMBLE_CHECK_EQ(this->encodingType_, EncodingType::MainlyConstant);
-    const char* pos = data.data() + this->dataOffset_;
-    const auto isCommonSize = encoding::readUint32(pos);
-    buildRankDirectory({pos, isCommonSize}, options);
-    pos += isCommonSize;
+    const auto payload =
+        mainlyconstant::readPayload(data.data() + this->dataOffset_);
+    if (!payload.uncommonCounts.empty()) {
+      openFromUncommonCounts(payload, options);
+    } else {
+      buildRankDirectory(payload.isCommon, options);
+    }
 
-    const auto otherValuesSize = encoding::readUint32(pos);
     otherValues_ = detail::createTypedEncodingViewOrMaterialized<T>(
-        {pos, otherValuesSize}, this->pool_, options);
+        payload.otherValues, this->pool_, options);
     NIMBLE_CHECK_NOT_NULL(otherValues_);
-    pos += otherValuesSize;
+    const char* pos = payload.commonValue;
 
     commonValue_ = encoding::read<physicalType>(pos);
     NIMBLE_CHECK_EQ(
         pos, data.data() + data.size(), "Unexpected MainlyConstant view end.");
     NIMBLE_CHECK_EQ(
-        uncommonBefore(this->rowCount_), otherValues_->rowCount());
+        lazy_ ? blockRanks_[blockRanks_.size() - 1]
+              : uncommonBefore(this->rowCount_),
+        otherValues_->rowCount());
+  }
+
+  /// Whether the view opened from stored uncommon counts, decoding isCommon
+  /// flags only for the blocks a read touches.
+  bool opensLazily() const {
+    return lazy_;
+  }
+
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    if (!lazy_) {
+      TypedEncodingView<T>::appendReadSpans(ranges, spans);
+      return;
+    }
+    // Whole blocks of flags, and the other values between the blocks' ranks.
+    std::vector<RowRange> flagRanges;
+    std::vector<RowRange> otherRanges;
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      const uint32_t first = range.startRow / kBlockRows;
+      const uint32_t last = (range.endRow - 1) / kBlockRows;
+      detail::appendMerged(
+          flagRanges,
+          first * kBlockRows,
+          std::min(this->rowCount_, (last + 1) * kBlockRows));
+      detail::appendMerged(
+          otherRanges, blockRanks_[first], blockRanks_[last + 1]);
+    }
+    isCommon_->appendReadSpans(flagRanges, spans);
+    otherValues_->appendReadSpans(otherRanges, spans);
   }
 
   ~MainlyConstantEncodingView() override {
@@ -124,6 +165,84 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
     }
   }
 
+  // --- Open from stored uncommon counts ---
+  //
+  // The counts give the rank at every block of kBlockRows rows. They are
+  // decoded on open; uncommon_ is sized for every row but left unwritten,
+  // and a read fills the words of the blocks it touches from the isCommon
+  // view the first time each is touched.
+
+  static constexpr uint32_t kFillStripes = 16;
+  static_assert(kBlockRows == mainlyconstant::kCountBlockRows);
+
+  void openFromUncommonCounts(
+      const mainlyconstant::Payload& payload,
+      const Encoding::Options& options) {
+    const uint32_t rowCount = this->rowCount_;
+    const uint32_t numBlocks = (rowCount + kBlockRows - 1) / kBlockRows;
+    isCommon_ = detail::createTypedEncodingViewOrMaterialized<bool>(
+        payload.isCommon, this->pool_, options);
+    NIMBLE_CHECK_NOT_NULL(isCommon_);
+    NIMBLE_CHECK_EQ(isCommon_->rowCount(), rowCount);
+    auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
+    auto counts = EncodingFactory{options}.create(
+        *this->pool_, payload.uncommonCounts, noStringBufferFactory);
+    NIMBLE_CHECK_NOT_NULL(counts);
+    NIMBLE_CHECK_EQ(counts->rowCount(), numBlocks);
+    // blockRanks_[b] is the uncommon rows before block b, with the total at
+    // the end.
+    blockRanks_.resize(numBlocks + 1);
+    blockRanks_[0] = 0;
+    counts->materialize(numBlocks, blockRanks_.data() + 1);
+    for (uint32_t block = 1; block <= numBlocks; ++block) {
+      blockRanks_[block] += blockRanks_[block - 1];
+    }
+    // One word more than the rows need, so a rank at rowCount reads a word.
+    uncommon_.resize((rowCount + 63) / 64 + 1);
+    filled_ = std::make_unique<std::atomic<uint8_t>[]>(numBlocks);
+    for (uint32_t block = 0; block < numBlocks; ++block) {
+      filled_[block].store(0, std::memory_order_relaxed);
+    }
+    lazy_ = true;
+  }
+
+  // Makes the flags of rows [offset, end) readable.
+  void ensureRows(uint32_t offset, uint32_t end) const {
+    if (!lazy_) {
+      return;
+    }
+    const uint32_t last = (end - 1) / kBlockRows;
+    for (uint32_t block = offset / kBlockRows; block <= last; ++block) {
+      if (FOLLY_UNLIKELY(
+              filled_[block].load(std::memory_order_acquire) == 0)) {
+        fillBlock(block);
+      }
+    }
+  }
+
+  FOLLY_NOINLINE void fillBlock(uint32_t block) const {
+    std::lock_guard<std::mutex> lock{fillMutexes_[block % kFillStripes]};
+    if (filled_[block].load(std::memory_order_relaxed) != 0) {
+      return;
+    }
+    const uint32_t start = block * kBlockRows;
+    const uint32_t count = std::min(kBlockRows, this->rowCount_ - start);
+    std::array<bool, kBlockRows> flags;
+    isCommon_->read(start, count, flags.data());
+    std::array<uint64_t, kWordsPerBlock> words{};
+    uint32_t uncommon = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      words[i / 64] |= static_cast<uint64_t>(!flags[i]) << (i % 64);
+      uncommon += !flags[i];
+    }
+    NIMBLE_CHECK_EQ(uncommon, blockRanks_[block + 1] - blockRanks_[block]);
+    auto* out = const_cast<uint64_t*>(uncommon_.data()) + start / 64;
+    for (uint32_t w = 0; w < (count + 63) / 64; ++w) {
+      out[w] = words[w];
+    }
+    filled_[block].store(1, std::memory_order_release);
+  }
+
   bool isUncommon(uint32_t row) const {
     return (uncommon_[row / 64] >> (row % 64)) & 1;
   }
@@ -146,6 +265,7 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
 
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
+    ensureRows(index, index + 1);
     if (!isUncommon(index)) {
       return detail::castFromPhysicalType<T>(commonValue_);
     }
@@ -158,6 +278,7 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
     if (length == 0) {
       return;
     }
+    ensureRows(offset, offset + length);
     uint32_t rank = uncommonBefore(offset);
     // A long read takes its uncommon values in one read of the child and
     // places them a word of flags at a time, visiting only the set bits, so
@@ -219,6 +340,11 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   Vector<uint64_t> uncommon_;
   // [b] = uncommon rows in [0, b * kBlockRows).
   Vector<uint32_t> blockRanks_;
+  // Set when opened from stored uncommon counts.
+  bool lazy_{false};
+  std::unique_ptr<TypedEncodingView<bool>> isCommon_;
+  std::unique_ptr<std::atomic<uint8_t>[]> filled_;
+  mutable std::array<std::mutex, kFillStripes> fillMutexes_;
   std::unique_ptr<TypedEncodingView<T>> otherValues_;
   physicalType commonValue_;
 };

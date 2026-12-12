@@ -96,6 +96,17 @@ class DictionaryEncodingView final : public TypedEncodingView<T> {
   static constexpr uint32_t kResolvedAlphabetLimit = 1u << 16;
 
   // The alphabet, already decoded. Empty when it was not worth holding.
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    indices_->appendReadSpans(ranges, spans);
+    // An alphabet not resolved on open is reached by value, so all of it.
+    if (resolved_.empty() && !ranges.empty() && alphabet_->rowCount() > 0) {
+      const RowRange whole{0, alphabet_->rowCount()};
+      alphabet_->appendReadSpans({&whole, 1}, spans);
+    }
+  }
+
   std::vector<physicalType> resolved_;
   std::unique_ptr<TypedEncodingView<T>> alphabet_;
   std::unique_ptr<TypedEncodingView<uint32_t>> indices_;

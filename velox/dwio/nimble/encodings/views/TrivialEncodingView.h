@@ -51,6 +51,24 @@ class TrivialEncodingView final : public TypedEncodingView<T> {
         "Unexpected Trivial view end.");
   }
 
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    const std::string_view payload{
+        reinterpret_cast<const char*>(values_),
+        static_cast<size_t>(this->rowCount_) * sizeof(physicalType)};
+    for (const auto& range : ranges) {
+      if (!this->appendPayloadSpan(
+              payload,
+              static_cast<uint64_t>(range.startRow) * sizeof(physicalType),
+              static_cast<uint64_t>(range.endRow) * sizeof(physicalType),
+              spans)) {
+        TypedEncodingView<T>::appendReadSpans(ranges, spans);
+        return;
+      }
+    }
+  }
+
  private:
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);

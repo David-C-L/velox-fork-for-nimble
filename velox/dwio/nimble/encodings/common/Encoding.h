@@ -141,12 +141,15 @@ class Encoding {
     /// fewer dependent loads on the hot path.
     bool frequencyPartitionResolveTierValues = true;
 
-    /// EXPERIMENTATION: When true, RLE and FrequencyPartition (TierTagArray)
-    /// store a small open index next to their streams, so a view opens
-    /// without decoding per-run or per-row state: RLE stores the rows covered
-    /// by every rle::kRunStartStride runs, FrequencyPartition stores every
-    /// bucket's row count per kTagGroupRows rows. A view then decodes run
-    /// lengths and tags for the parts a read touches only. The index is
+    /// EXPERIMENTATION: When true, RLE, FrequencyPartition (TierTagArray),
+    /// MainlyConstant and Delta store a small open index next to their
+    /// streams, so a view opens without decoding per-run or per-row state:
+    /// RLE stores the rows covered by every rle::kRunStartStride runs,
+    /// FrequencyPartition every bucket's row count per kTagGroupRows rows,
+    /// MainlyConstant the uncommon rows per mainlyconstant::kCountBlockRows
+    /// rows, and Delta the value at every delta::kCheckpointStride-th row
+    /// (which gives it a view). A view then decodes run lengths, tags, flags
+    /// and deltas for the parts a read touches only. The index is
     /// flagged in the stream, so readers are self-describing; off by default,
     /// which leaves encoded bytes unchanged.
     bool storedOpenIndex{false};

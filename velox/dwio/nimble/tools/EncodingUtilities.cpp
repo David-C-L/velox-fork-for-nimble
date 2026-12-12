@@ -18,6 +18,8 @@
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/encodings/BitRangeSplitEncoding.h"
 #include "velox/dwio/nimble/encodings/FsstEncoding.h"
+#include "velox/dwio/nimble/encodings/DeltaEncoding.h"
+#include "velox/dwio/nimble/encodings/MainlyConstantEncoding.h"
 #include "velox/dwio/nimble/encodings/RLEEncoding.h"
 #ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
 #include "velox/dwio/nimble/encodings/subintsplit/Format.h"
@@ -351,24 +353,31 @@ void traverseEncodings(
       break;
     }
     case EncodingType::MainlyConstant: {
-      const char* pos = stream.data() + dataOffset;
-      const uint32_t isCommonBytes = encoding::readUint32(pos);
+      const auto payload =
+          mainlyconstant::readPayload(stream.data() + dataOffset);
       traverseEncodings(
-          {pos, isCommonBytes},
+          payload.isCommon,
           level + 1,
           0,
           "IsCommon",
           useVarintRowCount,
           visitor);
-      pos += isCommonBytes;
-      const uint32_t otherValueBytes = encoding::readUint32(pos);
       traverseEncodings(
-          {pos, otherValueBytes},
+          payload.otherValues,
           level + 1,
           1,
           "OtherValues",
           useVarintRowCount,
           visitor);
+      if (!payload.uncommonCounts.empty()) {
+        traverseEncodings(
+            payload.uncommonCounts,
+            level + 1,
+            2,
+            "UncommonCounts",
+            useVarintRowCount,
+            visitor);
+      }
       break;
     }
     case EncodingType::Dictionary: {
@@ -438,32 +447,45 @@ void traverseEncodings(
       break;
     }
     case EncodingType::Delta: {
-      const char* pos = stream.data() + dataOffset;
-      const uint32_t deltaBytes = encoding::readUint32(pos);
-      const uint32_t restatementBytes = encoding::readUint32(pos);
+      const auto payload = delta::readPayload(
+          stream.data() + dataOffset, stream.data() + stream.size());
       traverseEncodings(
-          {pos, deltaBytes},
+          payload.deltas,
           level + 1,
           0,
           "Deltas",
           useVarintRowCount,
           visitor);
-      pos += deltaBytes;
       traverseEncodings(
-          {pos, restatementBytes},
+          payload.restatements,
           level + 1,
           1,
           "Restatements",
           useVarintRowCount,
           visitor);
-      pos += restatementBytes;
       traverseEncodings(
-          {pos, stream.size() - (pos - stream.data())},
+          payload.isRestatements,
           level + 1,
           2,
           "IsRestatements",
           useVarintRowCount,
           visitor);
+      if (!payload.checkpointValues.empty()) {
+        traverseEncodings(
+            payload.checkpointValues,
+            level + 1,
+            3,
+            "CheckpointValues",
+            useVarintRowCount,
+            visitor);
+        traverseEncodings(
+            payload.checkpointRestatements,
+            level + 1,
+            4,
+            "CheckpointRestatements",
+            useVarintRowCount,
+            visitor);
+      }
       break;
     }
     case EncodingType::Nullable: {

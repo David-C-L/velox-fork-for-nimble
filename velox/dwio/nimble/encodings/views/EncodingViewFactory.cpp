@@ -23,6 +23,7 @@
 #include "velox/dwio/nimble/encodings/views/BlockBitPackingEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/ConstantEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/DeltaBlockEncodingView.h"
+#include "velox/dwio/nimble/encodings/views/DeltaEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/DictionaryEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/EliasFanoEncodingView.h"
 #include "velox/dwio/nimble/encodings/views/FOREncodingView.h"
@@ -126,6 +127,15 @@ std::unique_ptr<TypedEncodingView<T>> createTypedEncodingView(
       NIMBLE_INCOMPATIBLE_ENCODING(
           "FOR encoding should not be selected for non-integral data type: {}.",
           TypeTraits<T>::dataType);
+    case EncodingType::Delta:
+      // Only a Delta stream that stores checkpoints can be read in place.
+      if constexpr (isIntegralType<T>() && !std::is_same_v<T, bool>) {
+        if (delta::hasCheckpoints(data, options.useVarintRowCount)) {
+          return std::make_unique<DeltaEncodingView<T>>(data, pool, options);
+        }
+      }
+      NIMBLE_UNSUPPORTED(
+          "Delta without checkpoints does not support EncodingView.");
     case EncodingType::DeltaBlock:
       if constexpr (isIntegralType<T>()) {
         return std::make_unique<DeltaBlockEncodingView<T>>(data, pool, options);
