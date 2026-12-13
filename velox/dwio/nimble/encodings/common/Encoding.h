@@ -154,6 +154,15 @@ class Encoding {
     /// which leaves encoded bytes unchanged.
     bool storedOpenIndex{false};
 
+    /// EXPERIMENTATION, reader side: when nonzero, a view opened from a
+    /// stored open index that is told of a range list about to be read
+    /// (EncodingView::willReadRanges) decodes the span of index groups the
+    /// list covers in one pass, instead of group by group as reads arrive,
+    /// if the list is expected to touch at least this percentage of the
+    /// stream's index groups. Zero, the default, always decodes group by
+    /// group.
+    uint8_t storedOpenIndexBulkPercent{0};
+
     /// Block size for BlockBitPacking encoding. Determines how many rows
     /// are packed per block. Written to the stream header; the reader
     /// reads it back from the stream (self-describing).

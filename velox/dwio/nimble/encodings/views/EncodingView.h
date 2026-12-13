@@ -16,6 +16,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -52,6 +56,83 @@ appendMerged(std::vector<RowRange>& ranges, uint32_t begin, uint32_t end) {
   }
   ranges.emplace_back(begin, end);
 }
+
+/// Whether a read of `numRanges` ranges holding `totalRows` rows, lying in
+/// index groups [firstGroup, lastGroup] of a stream with `numGroups` groups of
+/// `rowsPerGroup` rows on average, is expected to touch at least `percent` of
+/// the stream's groups. Estimated from the counts alone, as if the ranges
+/// were spread evenly over the span, so it costs nothing per range.
+inline bool touchesGroupFraction(
+    uint64_t numRanges,
+    uint64_t totalRows,
+    double rowsPerGroup,
+    uint32_t firstGroup,
+    uint32_t lastGroup,
+    uint32_t numGroups,
+    uint32_t percent) {
+  if (percent == 0 || numGroups == 0 || lastGroup < firstGroup) {
+    return false;
+  }
+  const double span = static_cast<double>(lastGroup - firstGroup) + 1.0;
+  const double draws = static_cast<double>(numRanges) +
+      static_cast<double>(totalRows) / rowsPerGroup;
+  const double touched = span * (1.0 - std::exp(-draws / span));
+  return touched * 100.0 >=
+      static_cast<double>(percent) * static_cast<double>(numGroups);
+}
+
+/// The span of index groups a view has decoded in one pass, so a repeated
+/// hint for rows inside it returns at once.
+class BulkSpan {
+ public:
+  bool covers(uint32_t first, uint32_t last) const {
+    const uint64_t span = span_.load(std::memory_order_acquire);
+    return static_cast<uint32_t>(span >> 32) <= first &&
+        last < static_cast<uint32_t>(span);
+  }
+
+  // Records [first, last], merged with the recorded span when they touch.
+  void add(uint32_t first, uint32_t last) {
+    const uint64_t span = span_.load(std::memory_order_relaxed);
+    uint32_t low = static_cast<uint32_t>(span >> 32);
+    uint32_t high = static_cast<uint32_t>(span);
+    if (low < high && first <= high && low <= last + 1) {
+      low = std::min(low, first);
+      high = std::max(high, last + 1);
+    } else {
+      low = first;
+      high = last + 1;
+    }
+    span_.store(
+        (static_cast<uint64_t>(low) << 32) | high, std::memory_order_release);
+  }
+
+ private:
+  // Low group in the high half, one past the high group in the low half.
+  std::atomic<uint64_t> span_{0};
+};
+
+/// Holds every stripe of a view's fill mutexes, for a pass over many groups.
+template <size_t N>
+class AllStripesLock {
+ public:
+  explicit AllStripesLock(std::array<std::mutex, N>& mutexes)
+      : mutexes_{mutexes} {
+    for (auto& mutex : mutexes_) {
+      mutex.lock();
+    }
+  }
+  ~AllStripesLock() {
+    for (auto& mutex : mutexes_) {
+      mutex.unlock();
+    }
+  }
+  AllStripesLock(const AllStripesLock&) = delete;
+  AllStripesLock& operator=(const AllStripesLock&) = delete;
+
+ private:
+  std::array<std::mutex, N>& mutexes_;
+};
 
 } // namespace detail
 
@@ -112,6 +193,15 @@ class EncodingView {
   /// does. A view whose one-pass decode beats its per-row path on a read
   /// that long may decode once here; reads are correct without the hint.
   virtual void willRead(uint32_t /*rows*/) const {}
+
+  /// A caller about to read `ranges` (ascending and disjoint, `totalRows`
+  /// rows in all) in pieces says so here. A view opened from a stored open
+  /// index may decode the groups the list covers in one pass
+  /// (Encoding::Options::storedOpenIndexBulkPercent); reads are correct
+  /// without the hint.
+  virtual void willReadRanges(
+      std::span<const RowRange> /*ranges*/,
+      uint64_t /*totalRows*/) const {}
 
  protected:
   // Appends bytes [begin, end) of `payload` (clamped to it) when the payload

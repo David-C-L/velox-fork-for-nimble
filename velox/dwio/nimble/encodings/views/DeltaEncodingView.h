@@ -197,6 +197,99 @@ class DeltaEncodingView final : public TypedEncodingView<T> {
     filled_[group].store(1, std::memory_order_release);
   }
 
+  // Decodes groups [first, last] in passes over the flags, deltas and
+  // restatements, skipping groups already filled.
+  FOLLY_NOINLINE void bulkFill(uint32_t first, uint32_t last) const {
+    constexpr uint32_t kPassGroups = 256;
+    detail::AllStripesLock<kFillStripes> lock{fillMutexes_};
+    const size_t passRows = static_cast<size_t>(kPassGroups) * kGroupRows;
+    const auto flags = std::make_unique<bool[]>(passRows);
+    thread_local std::vector<physicalType> deltas;
+    thread_local std::vector<physicalType> restatements;
+    deltas.resize(passRows);
+    restatements.resize(passRows);
+    auto* const out = const_cast<physicalType*>(values_.data());
+    for (uint32_t group = first; group <= last;) {
+      if (filled_[group].load(std::memory_order_relaxed) != 0) {
+        ++group;
+        continue;
+      }
+      uint32_t stop = group + 1;
+      while (stop <= last && stop - group < kPassGroups &&
+             filled_[stop].load(std::memory_order_relaxed) == 0) {
+        ++stop;
+      }
+      const uint32_t start = group * kGroupRows;
+      const uint32_t rows = std::min(this->rowCount_, stop * kGroupRows) - start;
+      physicalType value = checkpointValues_[group];
+      out[start] = value;
+      if (rows > 1) {
+        isRestatements_->read(start + 1, rows - 1, flags.get());
+        uint32_t numRestatements = 0;
+        for (uint32_t i = 0; i + 1 < rows; ++i) {
+          numRestatements += flags[i];
+        }
+        const uint32_t numDeltas = rows - 1 - numRestatements;
+        if (numDeltas > 0) {
+          deltas_->read(firstDelta(group), numDeltas, deltas.data());
+        }
+        if (numRestatements > 0) {
+          restatements_->read(
+              checkpointRestatements_[group],
+              numRestatements,
+              restatements.data());
+        }
+        uint32_t nextDelta = 0;
+        uint32_t nextRestatement = 0;
+        for (uint32_t i = 0; i + 1 < rows; ++i) {
+          value = flags[i]
+              ? restatements[nextRestatement++]
+              : static_cast<physicalType>(value + deltas[nextDelta++]);
+          out[start + i + 1] = value;
+        }
+      }
+      for (; group < stop; ++group) {
+        filled_[group].store(1, std::memory_order_release);
+      }
+    }
+    bulkSpan_.add(first, last);
+  }
+
+  void willReadRanges(std::span<const RowRange> ranges, uint64_t totalRows)
+      const final {
+    const uint32_t percent = this->options_.storedOpenIndexBulkPercent;
+    if (percent == 0 || ranges.empty() || totalRows == 0 ||
+        ranges.back().endRow == 0) {
+      return;
+    }
+    const uint32_t first = ranges.front().startRow / kGroupRows;
+    const uint32_t last = (ranges.back().endRow - 1) / kGroupRows;
+    if (bulkSpan_.covers(first, last) ||
+        !detail::touchesGroupFraction(
+            ranges.size(),
+            totalRows,
+            kGroupRows,
+            first,
+            last,
+            numGroups_,
+            percent)) {
+      return;
+    }
+    const RowRange rows{
+        first * kGroupRows, std::min(this->rowCount_, (last + 1) * kGroupRows)};
+    isRestatements_->willReadRanges({&rows, 1}, rows.numRows());
+    const RowRange deltas{firstDelta(first), firstDelta(last + 1)};
+    if (!deltas.empty()) {
+      deltas_->willReadRanges({&deltas, 1}, deltas.numRows());
+    }
+    const RowRange restatements{
+        checkpointRestatements_[first], checkpointRestatements_[last + 1]};
+    if (!restatements.empty()) {
+      restatements_->willReadRanges({&restatements, 1}, restatements.numRows());
+    }
+    bulkFill(first, last);
+  }
+
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
     ensureGroup(index / kGroupRows);
@@ -227,6 +320,7 @@ class DeltaEncodingView final : public TypedEncodingView<T> {
   Vector<physicalType> values_;
   std::unique_ptr<std::atomic<uint8_t>[]> filled_;
   mutable std::array<std::mutex, kFillStripes> fillMutexes_;
+  mutable detail::BulkSpan bulkSpan_;
 };
 
 } // namespace facebook::nimble

@@ -485,6 +485,17 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     const uint32_t rows = std::min(kGroupRows, this->rowCount_ - start);
     std::array<uint32_t, kGroupRows> wide;
     tags_->read(start, rows, wide.data());
+    fillGroupFromTags(group, wide.data());
+  }
+
+  // Writes group `group`'s blocks from its decoded tags and marks it filled.
+  // The caller holds the group's fill mutex.
+  void fillGroupFromTags(uint32_t group, const uint32_t* wide) const {
+    auto* out = const_cast<uint8_t*>(blocks_.data()) +
+        static_cast<size_t>(group) * kGroupBlocks * kBlockBytes;
+    std::array<uint32_t, kMaxBuckets> counts = groupRanks_[group];
+    const uint32_t rows =
+        std::min(kGroupRows, this->rowCount_ - group * kGroupRows);
     for (uint32_t done = 0; done < rows; done += kStride) {
       std::memset(out, 0, kHeaderBytes);
       std::memcpy(out, counts.data(), kMaxBuckets * sizeof(uint32_t));
@@ -503,6 +514,77 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
         counts == groupRanks_[group + 1],
         "FrequencyPartition tag-group counts do not match the tags.");
     groupStates_[group].store(kGroupFilled, std::memory_order_release);
+  }
+
+  // Decodes the tags of groups [first, last] in one pass over the tag
+  // stream, skipping groups already filled.
+  FOLLY_NOINLINE void bulkFill(uint32_t first, uint32_t last) const {
+    constexpr uint32_t kPassGroups = 16;
+    detail::AllStripesLock<kFillStripes> lock{fillMutexes_};
+    thread_local std::vector<uint32_t> wide;
+    wide.resize(static_cast<size_t>(kPassGroups) * kGroupRows);
+    for (uint32_t group = first; group <= last;) {
+      if (groupStates_[group].load(std::memory_order_relaxed) ==
+          kGroupFilled) {
+        ++group;
+        continue;
+      }
+      uint32_t stop = group + 1;
+      while (stop <= last && stop - group < kPassGroups &&
+             groupStates_[stop].load(std::memory_order_relaxed) !=
+                 kGroupFilled) {
+        ++stop;
+      }
+      const uint32_t start = group * kGroupRows;
+      const uint32_t rows = std::min(this->rowCount_, stop * kGroupRows) - start;
+      tags_->read(start, rows, wide.data());
+      for (uint32_t at = group; at < stop; ++at) {
+        fillGroupFromTags(at, wide.data() + (at - group) * kGroupRows);
+      }
+      group = stop;
+    }
+    bulkSpan_.add(first, last);
+  }
+
+  void willReadRanges(std::span<const RowRange> ranges, uint64_t totalRows)
+      const final {
+    const uint32_t percent = this->options_.storedOpenIndexBulkPercent;
+    if (!lazy_ || percent == 0 || ranges.empty() || totalRows == 0 ||
+        ranges.back().endRow == 0) {
+      return;
+    }
+    const uint32_t first = ranges.front().startRow / kGroupRows;
+    const uint32_t last = (ranges.back().endRow - 1) / kGroupRows;
+    if (bulkSpan_.covers(first, last) ||
+        !detail::touchesGroupFraction(
+            ranges.size(),
+            totalRows,
+            kGroupRows,
+            first,
+            last,
+            numGroups_,
+            percent)) {
+      return;
+    }
+    // The nested streams are about to be read over the same groups.
+    const RowRange rows{
+        first * kGroupRows, std::min(this->rowCount_, (last + 1) * kGroupRows)};
+    tags_->willReadRanges({&rows, 1}, rows.numRows());
+    for (uint32_t bucket = 0; bucket <= numTiers_; ++bucket) {
+      const RowRange ranks{
+          groupRanks_[first][bucket], groupRanks_[last + 1][bucket]};
+      if (ranks.empty()) {
+        continue;
+      }
+      if (bucket == numTiers_) {
+        if (fallback_ != nullptr) {
+          fallback_->willReadRanges({&ranks, 1}, ranks.numRows());
+        }
+      } else if (tiers_[bucket].keys != nullptr) {
+        tiers_[bucket].keys->willReadRanges({&ranks, 1}, ranks.numRows());
+      }
+    }
+    bulkFill(first, last);
   }
 
   uint8_t tagAt(uint32_t row) const {
@@ -976,6 +1058,7 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
   std::vector<std::array<uint32_t, kMaxBuckets>> groupRanks_;
   std::unique_ptr<std::atomic<uint8_t>[]> groupStates_;
   mutable std::array<std::mutex, kFillStripes> fillMutexes_;
+  mutable detail::BulkSpan bulkSpan_;
   // Set, and nothing else, when the stream has no TierTagArray index.
   std::unique_ptr<TypedEncodingView<T>> decoded_;
   // The full scan's decoded values (kCacheable only), filled once under

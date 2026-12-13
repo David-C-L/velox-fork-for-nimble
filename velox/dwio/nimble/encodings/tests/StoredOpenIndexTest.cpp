@@ -753,6 +753,114 @@ TEST_F(StoredOpenIndexTest, readSpansCoverReads) {
       serialized, column, {{5'000, 10}, {77'777, 10}, {199'990, 10}});
 }
 
+// With storedOpenIndexBulkPercent a hinted range list is decoded in one pass
+// over the groups it covers. Reads must match with the hint given on a fresh
+// view, on a view some groups of which are already filled, and for a list
+// the threshold leaves to the group-by-group path.
+TEST_F(StoredOpenIndexTest, bulkFillMatchesGroupFill) {
+  constexpr uint32_t kRows = 150'000;
+  std::mt19937_64 rng{31};
+  nimble::Vector<uint64_t> skewed{pool_.get()};
+  nimble::Vector<uint64_t> mostlyOne{pool_.get()};
+  nimble::Vector<uint64_t> rising{pool_.get()};
+  nimble::Vector<uint64_t> runColumn{pool_.get()};
+  uint64_t value = 9;
+  uint64_t runValue = 3;
+  for (uint32_t row = 0; row < kRows; ++row) {
+    const uint64_t draw = rng() % 1000;
+    skewed.push_back(draw < 600 ? draw % 2 : draw < 900 ? draw % 14 : draw);
+    mostlyOne.push_back(draw < 850 ? 1 : draw);
+    value = draw == 999 ? value / 2 : value + draw % 40;
+    rising.push_back(value);
+    if (draw < 300) {
+      runValue += 1 + draw % 9;
+    }
+    runColumn.push_back(runValue);
+  }
+  const auto rleNested = [](nimble::EncodingType parent,
+                            nimble::NestedEncodingIdentifier identifier) {
+    if (parent != nimble::EncodingType::RLE) {
+      return nimble::EncodingType::Trivial;
+    }
+    return identifier == nimble::EncodingIdentifiers::RunLength::RunLengths
+        ? nimble::EncodingType::FrequencyPartition
+        : identifier == nimble::EncodingIdentifiers::RunLength::RunValues
+        ? nimble::EncodingType::Delta
+        : nimble::EncodingType::Trivial;
+  };
+  auto tuning = nimble::subintsplit::kDefaultTuningConfig;
+  tuning.selector.storedOpenIndex = true;
+  nimble::Vector<uint64_t> column{pool_.get()};
+  for (uint32_t row = 0; row < kRows; ++row) {
+    column.push_back(
+        (runColumn[row] << 40) | (skewed[row] << 20) | (rng() & 0xfff));
+  }
+  struct Case {
+    const char* name;
+    std::string_view serialized;
+    const nimble::Vector<uint64_t>* values;
+  };
+  const std::vector<Case> cases{
+      {"FrequencyPartition",
+       encodeForced(
+           skewed, nimble::EncodingType::FrequencyPartition, allTrivial, true),
+       &skewed},
+      {"MainlyConstant",
+       encodeForced(
+           mostlyOne, nimble::EncodingType::MainlyConstant, allTrivial, true),
+       &mostlyOne},
+      {"Delta",
+       encodeForced(rising, nimble::EncodingType::Delta, allTrivial, true),
+       &rising},
+      {"RLE",
+       encodeForced(runColumn, nimble::EncodingType::RLE, rleNested, true),
+       &runColumn},
+      {"SubIntSplit",
+       nimble::test::Encoder<nimble::SubIntSplitEncoding<uint64_t>>::
+           encodeWithTuning(
+               *buffer_,
+               column,
+               tuning,
+               nimble::CompressionType::Uncompressed,
+               rleOptions(true),
+               /*realNestedSelection=*/true),
+       &column},
+  };
+  auto options = rleOptions(true);
+  for (const auto& testCase : cases) {
+    for (const uint8_t percent : {1, 50}) {
+      SCOPED_TRACE(fmt::format("{} percent={}", testCase.name, percent));
+      options.storedOpenIndexBulkPercent = percent;
+      const std::span<const uint64_t> rows{
+          testCase.values->data(), testCase.values->size()};
+      for (const uint32_t stride : {64u, 512u, 1'024u}) {
+        for (const auto& list : boundaryLists(kRows, stride)) {
+          std::vector<nimble::RowRange> ranges;
+          uint64_t totalRows = 0;
+          for (const auto& [offset, length] : list) {
+            ranges.emplace_back(offset, offset + length);
+            totalRows += length;
+          }
+          for (const bool prefill : {false, true}) {
+            auto view =
+                nimble::detail::createTypedEncodingViewOrMaterialized<uint64_t>(
+                    testCase.serialized, pool_.get(), options);
+            if (prefill) {
+              nimble::test::expectRangeListRead(
+                  *view, rows, {{kRows / 3, 2'000}, {kRows - 700, 700}});
+            }
+            view->willReadRanges(ranges, totalRows);
+            nimble::test::expectRangeListRead(*view, rows, list);
+            // A second hint for the same list finds the span decoded.
+            view->willReadRanges(ranges, totalRows);
+            nimble::test::expectRangeListRead(*view, rows, list);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(StoredOpenIndexTest, subIntSplitRoundTrips) {
   // A run-structured high field, a skewed middle field and a random low
   // field, so sections take RLE and FrequencyPartition among others.

@@ -597,6 +597,18 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
     if (totalRows > kViewChunkSize) {
       willRead(static_cast<uint32_t>(totalRows));
     }
+    if (this->options_.storedOpenIndexBulkPercent != 0) {
+      // Sections in row order see the list itself, so one opened from a
+      // stored index can decode the groups it covers in one pass.
+      for (const auto& section : sections_) {
+        const bool permuted = section.transform != nullptr &&
+            section.transform->positionMapping() ==
+                subintsplit::PositionMapping::Permuted;
+        if (!permuted) {
+          section.view->willReadRanges(ranges, totalRows);
+        }
+      }
+    }
     size_t rangeIndex = 0;
     while (rangeIndex < ranges.size()) {
       const uint32_t groupOffset = ranges[rangeIndex].startRow;

@@ -187,6 +187,70 @@ class RLEEncodingView final : public TypedEncodingView<T> {
     filled_[group].store(1, std::memory_order_release);
   }
 
+  // Decodes run ends for groups [first, last] in one pass over the run
+  // lengths, skipping groups already filled.
+  FOLLY_NOINLINE void bulkFill(uint32_t first, uint32_t last) const {
+    constexpr uint32_t kPassGroups = 256;
+    detail::AllStripesLock<kFillStripes> lock{fillMutexes_};
+    thread_local std::vector<uint32_t> lengths;
+    lengths.resize(static_cast<size_t>(kPassGroups) * kGroupRuns);
+    uint32_t* const runEnds = const_cast<uint32_t*>(runEnds_.data());
+    for (uint32_t group = first; group <= last;) {
+      if (filled_[group].load(std::memory_order_relaxed) != 0) {
+        ++group;
+        continue;
+      }
+      uint32_t stop = group + 1;
+      while (stop <= last && stop - group < kPassGroups &&
+             filled_[stop].load(std::memory_order_relaxed) == 0) {
+        ++stop;
+      }
+      const uint32_t firstRun = group * kGroupRuns;
+      const uint32_t numRuns =
+          std::min(runCount_, stop * kGroupRuns) - firstRun;
+      lengths_->read(firstRun, numRuns, lengths.data());
+      uint32_t end = groupStarts_[group];
+      for (uint32_t i = 0; i < numRuns; ++i) {
+        end += lengths[i];
+        runEnds[firstRun + i] = end;
+      }
+      NIMBLE_CHECK_EQ(end, groupStarts_[stop]);
+      for (; group < stop; ++group) {
+        filled_[group].store(1, std::memory_order_release);
+      }
+    }
+    bulkSpan_.add(first, last);
+  }
+
+  void willReadRanges(std::span<const RowRange> ranges, uint64_t totalRows)
+      const final {
+    const uint32_t percent = this->options_.storedOpenIndexBulkPercent;
+    if (!lazy_ || percent == 0 || ranges.empty() || totalRows == 0 ||
+        ranges.back().endRow == 0) {
+      return;
+    }
+    const uint32_t numGroups = static_cast<uint32_t>(groupStarts_.size()) - 1;
+    const uint32_t first = groupOf(ranges.front().startRow);
+    const uint32_t last = groupOf(ranges.back().endRow - 1);
+    if (bulkSpan_.covers(first, last) ||
+        !detail::touchesGroupFraction(
+            ranges.size(),
+            totalRows,
+            static_cast<double>(this->rowCount_) / numGroups,
+            first,
+            last,
+            numGroups,
+            percent)) {
+      return;
+    }
+    // The nested streams are about to be read over the same runs.
+    const RowRange runs{
+        first * kGroupRuns, std::min(runCount_, (last + 1) * kGroupRuns)};
+    lengths_->willReadRanges({&runs, 1}, runs.numRows());
+    values_->willReadRanges({&runs, 1}, runs.numRows());
+    bulkFill(first, last);
+  }
+
   // Fills every group with a run in [offset, offset + length) and returns the
   // run holding `offset`. The groups are adjacent in runEnds_, so the caller
   // walks them as it would the whole table.
@@ -503,6 +567,7 @@ class RLEEncodingView final : public TypedEncodingView<T> {
   std::unique_ptr<TypedEncodingView<uint32_t>> lengths_;
   std::unique_ptr<std::atomic<uint8_t>[]> filled_;
   mutable std::array<std::mutex, kFillStripes> fillMutexes_;
+  mutable detail::BulkSpan bulkSpan_;
 };
 
 template <>

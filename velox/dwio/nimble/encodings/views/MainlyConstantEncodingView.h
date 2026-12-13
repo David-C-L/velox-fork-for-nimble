@@ -229,6 +229,14 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
     const uint32_t count = std::min(kBlockRows, this->rowCount_ - start);
     std::array<bool, kBlockRows> flags;
     isCommon_->read(start, count, flags.data());
+    fillBlockFromFlags(block, flags.data());
+  }
+
+  // Writes block `block`'s words from its decoded flags and marks it filled.
+  // The caller holds the block's fill mutex.
+  void fillBlockFromFlags(uint32_t block, const bool* flags) const {
+    const uint32_t start = block * kBlockRows;
+    const uint32_t count = std::min(kBlockRows, this->rowCount_ - start);
     std::array<uint64_t, kWordsPerBlock> words{};
     uint32_t uncommon = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -241,6 +249,65 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
       out[w] = words[w];
     }
     filled_[block].store(1, std::memory_order_release);
+  }
+
+  // Decodes the flags of blocks [first, last] in one pass, skipping blocks
+  // already filled.
+  FOLLY_NOINLINE void bulkFill(uint32_t first, uint32_t last) const {
+    constexpr uint32_t kPassBlocks = 32;
+    detail::AllStripesLock<kFillStripes> lock{fillMutexes_};
+    const auto flags = std::make_unique<bool[]>(
+        static_cast<size_t>(kPassBlocks) * kBlockRows);
+    for (uint32_t block = first; block <= last;) {
+      if (filled_[block].load(std::memory_order_relaxed) != 0) {
+        ++block;
+        continue;
+      }
+      uint32_t stop = block + 1;
+      while (stop <= last && stop - block < kPassBlocks &&
+             filled_[stop].load(std::memory_order_relaxed) == 0) {
+        ++stop;
+      }
+      const uint32_t start = block * kBlockRows;
+      const uint32_t rows = std::min(this->rowCount_, stop * kBlockRows) - start;
+      isCommon_->read(start, rows, flags.get());
+      for (uint32_t at = block; at < stop; ++at) {
+        fillBlockFromFlags(at, flags.get() + (at - block) * kBlockRows);
+      }
+      block = stop;
+    }
+    bulkSpan_.add(first, last);
+  }
+
+  void willReadRanges(std::span<const RowRange> ranges, uint64_t totalRows)
+      const final {
+    const uint32_t percent = this->options_.storedOpenIndexBulkPercent;
+    if (!lazy_ || percent == 0 || ranges.empty() || totalRows == 0 ||
+        ranges.back().endRow == 0) {
+      return;
+    }
+    const uint32_t numBlocks = static_cast<uint32_t>(blockRanks_.size()) - 1;
+    const uint32_t first = ranges.front().startRow / kBlockRows;
+    const uint32_t last = (ranges.back().endRow - 1) / kBlockRows;
+    if (bulkSpan_.covers(first, last) ||
+        !detail::touchesGroupFraction(
+            ranges.size(),
+            totalRows,
+            kBlockRows,
+            first,
+            last,
+            numBlocks,
+            percent)) {
+      return;
+    }
+    const RowRange rows{
+        first * kBlockRows, std::min(this->rowCount_, (last + 1) * kBlockRows)};
+    isCommon_->willReadRanges({&rows, 1}, rows.numRows());
+    const RowRange others{blockRanks_[first], blockRanks_[last + 1]};
+    if (!others.empty()) {
+      otherValues_->willReadRanges({&others, 1}, others.numRows());
+    }
+    bulkFill(first, last);
   }
 
   bool isUncommon(uint32_t row) const {
@@ -345,6 +412,7 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   std::unique_ptr<TypedEncodingView<bool>> isCommon_;
   std::unique_ptr<std::atomic<uint8_t>[]> filled_;
   mutable std::array<std::mutex, kFillStripes> fillMutexes_;
+  mutable detail::BulkSpan bulkSpan_;
   std::unique_ptr<TypedEncodingView<T>> otherValues_;
   physicalType commonValue_;
 };

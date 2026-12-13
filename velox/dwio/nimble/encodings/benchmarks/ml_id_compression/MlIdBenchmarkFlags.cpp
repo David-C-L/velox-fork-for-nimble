@@ -277,6 +277,13 @@ DEFINE_bool(
     "runs, bucket counts every 1024 rows) that their views open from "
     "without decoding per-run or per-row state, and the split planner prices "
     "its bytes. Off, the default, leaves encoded bytes unchanged.");
+DEFINE_int32(
+    mlidc_sis_bulk_fill_percent,
+    0,
+    "Encoding::Options::storedOpenIndexBulkPercent: a view opened from a "
+    "stored open index decodes the index groups a gather's range list covers "
+    "in one pass when the list is expected to touch at least this percentage "
+    "of the stream's groups. 0, the default, decodes group by group.");
 DEFINE_string(
     mlidc_sis_section_candidates,
     "default",
