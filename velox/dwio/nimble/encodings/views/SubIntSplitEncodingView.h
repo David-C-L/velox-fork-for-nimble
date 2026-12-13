@@ -597,6 +597,45 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
     if (totalRows > kViewChunkSize) {
       willRead(static_cast<uint32_t>(totalRows));
     }
+    if (this->options_.viewDenseListSpanDecode && ranges.size() > 1 &&
+        totalRows > kViewChunkSize) {
+      // Encoding::Options::viewDenseListSpanDecode: a list this dense is
+      // nearly its covering span, so that span is decoded once, in the bulk
+      // path's chunks, and the ranges copied out of it.
+      const uint32_t spanStart = ranges.front().startRow;
+      const uint64_t span = ranges.back().endRow - spanStart;
+      if (totalRows * 4 >= span &&
+          span - totalRows <= ranges.size() * kProbeCostInDecodedRows) {
+        if (this->options_.storedOpenIndexBulkPercent != 0) {
+          const RowRange whole{spanStart, ranges.back().endRow};
+          for (const auto& section : sections_) {
+            section.view->willReadRanges({&whole, 1}, span);
+          }
+        }
+        // The span is what gets decoded, so the sections are told of it,
+        // as a bulk read of that many rows tells them.
+        willRead(static_cast<uint32_t>(span));
+        thread_local velox::raw_vector<physicalType> decoded;
+        decoded.resize(span);
+        readPhysicalBlock(spanStart, static_cast<uint32_t>(span), decoded.data());
+        const physicalType* const source = decoded.data() - spanStart;
+        for (const auto& range : ranges) {
+          const uint32_t count = range.numRows();
+          const physicalType* const from = source + range.startRow;
+          if (count <= 8) {
+            // A list this dense is mostly ranges of a few rows, for which a
+            // library copy costs more in its call than in its moves.
+            for (uint32_t i = 0; i < count; ++i) {
+              output[i] = from[i];
+            }
+          } else {
+            std::copy_n(from, count, output);
+          }
+          output += count;
+        }
+        return;
+      }
+    }
     if (this->options_.storedOpenIndexBulkPercent != 0) {
       // Sections in row order see the list itself, so one opened from a
       // stored index can decode the groups it covers in one pass.

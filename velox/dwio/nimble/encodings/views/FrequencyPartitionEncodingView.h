@@ -501,13 +501,18 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       std::memcpy(out, counts.data(), kMaxBuckets * sizeof(uint32_t));
       auto* blockTags = out + kHeaderBytes;
       const uint32_t count = std::min(kStride, rows - done);
+      // Narrowing and counting are separate loops so that both vectorize; a
+      // count kept per row would serialize on the counters.
+      const uint32_t* const blockWide = wide + done;
+      const uint32_t fallbackTag = numTiers_;
       for (uint32_t i = 0; i < count; ++i) {
-        const auto bucket =
-            static_cast<uint8_t>(std::min(wide[done + i], numTiers_));
-        blockTags[i] = bucket;
-        ++counts[bucket];
+        blockTags[i] = static_cast<uint8_t>(std::min(blockWide[i], fallbackTag));
       }
       std::fill(blockTags + count, blockTags + kStride, kPadTag);
+      for (uint32_t bucket = 0; bucket <= numTiers_; ++bucket) {
+        counts[bucket] +=
+            countEqual(blockTags, count, static_cast<uint8_t>(bucket));
+      }
       out += kBlockBytes;
     }
     NIMBLE_CHECK(

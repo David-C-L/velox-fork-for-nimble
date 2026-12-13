@@ -203,7 +203,12 @@ class DeltaEncodingView final : public TypedEncodingView<T> {
     constexpr uint32_t kPassGroups = 256;
     detail::AllStripesLock<kFillStripes> lock{fillMutexes_};
     const size_t passRows = static_cast<size_t>(kPassGroups) * kGroupRows;
-    const auto flags = std::make_unique<bool[]>(passRows);
+    // Scratch kept per thread, so a pass does not allocate and zero it.
+    thread_local std::unique_ptr<bool[]> flagScratch;
+    if (flagScratch == nullptr) {
+      flagScratch = std::make_unique_for_overwrite<bool[]>(passRows);
+    }
+    bool* const flags = flagScratch.get();
     thread_local std::vector<physicalType> deltas;
     thread_local std::vector<physicalType> restatements;
     deltas.resize(passRows);
@@ -224,7 +229,7 @@ class DeltaEncodingView final : public TypedEncodingView<T> {
       physicalType value = checkpointValues_[group];
       out[start] = value;
       if (rows > 1) {
-        isRestatements_->read(start + 1, rows - 1, flags.get());
+        isRestatements_->read(start + 1, rows - 1, flags);
         uint32_t numRestatements = 0;
         for (uint32_t i = 0; i + 1 < rows; ++i) {
           numRestatements += flags[i];

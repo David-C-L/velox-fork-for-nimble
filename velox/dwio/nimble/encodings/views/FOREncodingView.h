@@ -308,7 +308,36 @@ class FOREncodingView final : public TypedEncodingView<T> {
     NIMBLE_CHECK_LE(bitWidth, sizeof(physicalType) * 8);
     const auto reference = references_[frame];
     auto rowBitOffset = bitOffset(frame) + positionInFrame * bitWidth;
-    for (uint32_t i = 0; i < length; ++i) {
+    uint32_t i = 0;
+    if (bitWidth == 0) {
+      const auto value = addResidual(reference, 0);
+      std::fill(output, output + length, value);
+      return;
+    }
+    if (bitWidth <= 56) {
+      // Every residual lies in the 64 bits loaded at its byte, so the loop
+      // has no branch on the width and no dependence between rows. It stops
+      // where that load would pass the payload's end.
+      const uint64_t mask = (uint64_t{1} << bitWidth) - 1;
+      const auto* const packed = reinterpret_cast<const uint8_t*>(packedData_);
+      uint32_t fast = 0;
+      if (packedDataBytes_ >= sizeof(uint64_t)) {
+        const uint64_t lastBit =
+            (static_cast<uint64_t>(packedDataBytes_) - sizeof(uint64_t)) * 8 + 7;
+        if (rowBitOffset <= lastBit) {
+          fast = static_cast<uint32_t>(std::min<uint64_t>(
+              length, (lastBit - rowBitOffset) / bitWidth + 1));
+        }
+      }
+      for (; i < fast; ++i) {
+        const uint64_t bit = rowBitOffset + static_cast<uint64_t>(i) * bitWidth;
+        uint64_t window;
+        std::memcpy(&window, packed + (bit >> 3), sizeof(window));
+        output[i] = addResidual(reference, (window >> (bit & 7)) & mask);
+      }
+      rowBitOffset += static_cast<uint64_t>(fast) * bitWidth;
+    }
+    for (; i < length; ++i) {
       output[i] = addResidual(reference, residualAt(rowBitOffset, bitWidth));
       rowBitOffset += bitWidth;
     }

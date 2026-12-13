@@ -238,10 +238,22 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
     const uint32_t start = block * kBlockRows;
     const uint32_t count = std::min(kBlockRows, this->rowCount_ - start);
     std::array<uint64_t, kWordsPerBlock> words{};
-    uint32_t uncommon = 0;
-    for (uint32_t i = 0; i < count; ++i) {
+    // Eight flags (bytes of 0 or 1) at a time: inverted, then gathered into
+    // one byte by a multiply that moves bit 8k to bit 56 + k.
+    uint32_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+      uint64_t eight;
+      std::memcpy(&eight, flags + i, sizeof(eight));
+      eight ^= 0x0101010101010101ULL;
+      const uint64_t bits = (eight * 0x0102040810204080ULL) >> 56;
+      words[i / 64] |= bits << (i % 64);
+    }
+    for (; i < count; ++i) {
       words[i / 64] |= static_cast<uint64_t>(!flags[i]) << (i % 64);
-      uncommon += !flags[i];
+    }
+    uint32_t uncommon = 0;
+    for (const auto word : words) {
+      uncommon += __builtin_popcountll(word);
     }
     NIMBLE_CHECK_EQ(uncommon, blockRanks_[block + 1] - blockRanks_[block]);
     auto* out = const_cast<uint64_t*>(uncommon_.data()) + start / 64;
@@ -256,8 +268,13 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
   FOLLY_NOINLINE void bulkFill(uint32_t first, uint32_t last) const {
     constexpr uint32_t kPassBlocks = 32;
     detail::AllStripesLock<kFillStripes> lock{fillMutexes_};
-    const auto flags = std::make_unique<bool[]>(
-        static_cast<size_t>(kPassBlocks) * kBlockRows);
+    // Scratch kept per thread, so a pass does not allocate and zero it.
+    thread_local std::unique_ptr<bool[]> flagScratch;
+    if (flagScratch == nullptr) {
+      flagScratch = std::make_unique_for_overwrite<bool[]>(
+          static_cast<size_t>(kPassBlocks) * kBlockRows);
+    }
+    bool* const flags = flagScratch.get();
     for (uint32_t block = first; block <= last;) {
       if (filled_[block].load(std::memory_order_relaxed) != 0) {
         ++block;
@@ -270,9 +287,9 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
       }
       const uint32_t start = block * kBlockRows;
       const uint32_t rows = std::min(this->rowCount_, stop * kBlockRows) - start;
-      isCommon_->read(start, rows, flags.get());
+      isCommon_->read(start, rows, flags);
       for (uint32_t at = block; at < stop; ++at) {
-        fillBlockFromFlags(at, flags.get() + (at - block) * kBlockRows);
+        fillBlockFromFlags(at, flags + (at - block) * kBlockRows);
       }
       block = stop;
     }

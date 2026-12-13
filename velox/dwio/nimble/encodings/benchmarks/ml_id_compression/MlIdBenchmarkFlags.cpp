@@ -278,6 +278,13 @@ DEFINE_bool(
     "without decoding per-run or per-row state, and the split planner prices "
     "its bytes. Off, the default, leaves encoded bytes unchanged.");
 DEFINE_bool(
+    mlidc_sis_dense_span_decode,
+    false,
+    "Encoding::Options::viewDenseListSpanDecode: a SubIntSplit view serves a "
+    "range list whose ranges lie close together (mean gap at most 64 rows, "
+    "at least a quarter of the covering span selected) by decoding the "
+    "covering span once and copying the ranges out. Off by default.");
+DEFINE_bool(
     mlidc_huffman_reference_decoder,
     false,
     "Encoding::Options::huffmanReferenceDecoder: decode Huffman streams one "

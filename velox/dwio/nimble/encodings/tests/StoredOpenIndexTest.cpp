@@ -861,6 +861,58 @@ TEST_F(StoredOpenIndexTest, bulkFillMatchesGroupFill) {
   }
 }
 
+// A dense range list read through viewDenseListSpanDecode decodes its
+// covering span once; it must return what the group-by-group read returns,
+// with and without a stored index and the bulk switch.
+TEST_F(StoredOpenIndexTest, denseListSpanDecodeMatches) {
+  constexpr uint32_t kRows = 120'000;
+  std::mt19937_64 rng{41};
+  nimble::Vector<uint64_t> column{pool_.get()};
+  uint64_t high = 0;
+  for (uint32_t row = 0; row < kRows; ++row) {
+    high += rng() % 4 == 0;
+    const uint64_t draw = rng() % 1000;
+    const uint64_t middle = draw < 700 ? draw % 2 : draw < 950 ? draw % 9 : draw;
+    column.push_back((high << 40) | (middle << 20) | (rng() & 0xfff));
+  }
+  const std::span<const uint64_t> rows{column.data(), column.size()};
+  // Two rows of every six, from a ragged start to a ragged end; and a list
+  // too sparse for the span decode.
+  std::vector<std::pair<uint32_t, uint32_t>> dense;
+  for (uint32_t at = 1'237; at + 2 < kRows - 911; at += 6) {
+    dense.emplace_back(at, 2);
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> sparse;
+  for (uint32_t at = 5; at + 2 < kRows; at += 700) {
+    sparse.emplace_back(at, 2);
+  }
+  for (const bool storedOpenIndex : {false, true}) {
+    nimble::Encoding::Options options;
+    options.storedOpenIndex = storedOpenIndex;
+    auto tuning = nimble::subintsplit::kDefaultTuningConfig;
+    tuning.selector.storedOpenIndex = storedOpenIndex;
+    const auto serialized = nimble::test::
+        Encoder<nimble::SubIntSplitEncoding<uint64_t>>::encodeWithTuning(
+            *buffer_,
+            column,
+            tuning,
+            nimble::CompressionType::Uncompressed,
+            options,
+            /*realNestedSelection=*/true);
+    for (const uint8_t bulkPercent : {0, 50}) {
+      SCOPED_TRACE(fmt::format(
+          "storedOpenIndex={} bulkPercent={}", storedOpenIndex, bulkPercent));
+      options.viewDenseListSpanDecode = true;
+      options.storedOpenIndexBulkPercent = bulkPercent;
+      for (const auto* list : {&dense, &sparse}) {
+        auto view = nimble::createEncodingView(serialized, pool_.get(), options);
+        nimble::test::expectRangeListRead(*view, rows, *list);
+        nimble::test::expectRangeListRead(*view, rows, *list);
+      }
+    }
+  }
+}
+
 TEST_F(StoredOpenIndexTest, subIntSplitRoundTrips) {
   // A run-structured high field, a skewed middle field and a random low
   // field, so sections take RLE and FrequencyPartition among others.

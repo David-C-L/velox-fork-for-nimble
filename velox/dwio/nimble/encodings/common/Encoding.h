@@ -168,6 +168,13 @@ class Encoding {
     /// values either way.
     bool huffmanReferenceDecoder{false};
 
+    /// EXPERIMENTATION, reader side: a SubIntSplit view serves a range list
+    /// whose ranges lie close together (mean gap at most the view's gap
+    /// bridging limit, and at least a quarter of the covering span selected)
+    /// by decoding the covering span once and copying the ranges out, rather
+    /// than group by group. Off by default.
+    bool viewDenseListSpanDecode{false};
+
     /// Block size for BlockBitPacking encoding. Determines how many rows
     /// are packed per block. Written to the stream header; the reader
     /// reads it back from the stream (self-describing).
