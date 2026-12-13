@@ -29,6 +29,8 @@
 #include <string_view>
 #include <vector>
 
+#include <sys/mman.h>
+
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
@@ -204,6 +206,24 @@ class EncodingView {
       uint64_t /*totalRows*/) const {}
 
  protected:
+  // Asks for huge pages behind a large array that is about to be written
+  // for the first time (an open state filled as reads arrive), so filling
+  // it takes a page fault per 2 MiB rather than per 4 KiB. A hint: ignored
+  // where transparent huge pages are off.
+  static constexpr bool kAdviseHugePages = false;
+  static void adviseHugePages(const void* data, size_t bytes) {
+    constexpr uintptr_t kHugePage = uintptr_t{2} << 20;
+    if (!kAdviseHugePages || bytes < 2 * kHugePage) {
+      return;
+    }
+    const auto address = reinterpret_cast<uintptr_t>(data);
+    const uintptr_t begin = (address + kHugePage - 1) & ~(kHugePage - 1);
+    const uintptr_t end = (address + bytes) & ~(kHugePage - 1);
+    if (begin < end) {
+      ::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
+    }
+  }
+
   // Appends bytes [begin, end) of `payload` (clamped to it) when the payload
   // lies in the encoded stream; false when it does not, as a decompressed
   // payload does not.

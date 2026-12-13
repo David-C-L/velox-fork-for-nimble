@@ -435,6 +435,8 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     }
 
     blocks_.resize(static_cast<size_t>(numBlocks) * kBlockBytes + kHeaderBytes);
+    EncodingView::adviseHugePages(
+        blocks_.data(), static_cast<size_t>(numBlocks) * kBlockBytes);
     auto* totals =
         blocks_.data() + static_cast<size_t>(numBlocks) * kBlockBytes;
     std::memset(totals, 0, kHeaderBytes);

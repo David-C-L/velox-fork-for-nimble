@@ -145,6 +145,8 @@ class RLEEncodingView final : public TypedEncodingView<T> {
     }
     NIMBLE_CHECK_EQ(groupStarts_[groups], this->rowCount_);
     runEnds_.resize(runCount_);
+    EncodingView::adviseHugePages(
+        runEnds_.data(), static_cast<size_t>(runCount_) * sizeof(uint32_t));
     filled_ = std::make_unique<std::atomic<uint8_t>[]>(groups);
     for (uint32_t group = 0; group < groups; ++group) {
       filled_[group].store(0, std::memory_order_relaxed);

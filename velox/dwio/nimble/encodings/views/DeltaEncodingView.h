@@ -97,6 +97,8 @@ class DeltaEncodingView final : public TypedEncodingView<T> {
         deltas_->rowCount() + restatements_->rowCount(), rowCount);
 
     values_.resize(rowCount);
+    EncodingView::adviseHugePages(
+        values_.data(), static_cast<size_t>(rowCount) * sizeof(physicalType));
     filled_ = std::make_unique<std::atomic<uint8_t>[]>(numGroups_);
     for (uint32_t group = 0; group < numGroups_; ++group) {
       filled_[group].store(0, std::memory_order_relaxed);
@@ -228,7 +230,16 @@ class DeltaEncodingView final : public TypedEncodingView<T> {
       const uint32_t rows = std::min(this->rowCount_, stop * kGroupRows) - start;
       physicalType value = checkpointValues_[group];
       out[start] = value;
-      if (rows > 1) {
+      if (rows > 1 &&
+          checkpointRestatements_[stop] == checkpointRestatements_[group]) {
+        // No restatement in the pass (the checkpoints count them), so every
+        // row is the one before plus a delta and the flags are not read.
+        deltas_->read(firstDelta(group), rows - 1, deltas.data());
+        for (uint32_t i = 0; i + 1 < rows; ++i) {
+          value = static_cast<physicalType>(value + deltas[i]);
+          out[start + i + 1] = value;
+        }
+      } else if (rows > 1) {
         isRestatements_->read(start + 1, rows - 1, flags);
         uint32_t numRestatements = 0;
         for (uint32_t i = 0; i + 1 < rows; ++i) {

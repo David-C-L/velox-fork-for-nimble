@@ -417,6 +417,9 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   void appendReadSpans(
       std::span<const RowRange> ranges,
       std::vector<EncodingView::ByteSpan>& spans) const final {
+    std::vector<RowRange> merged;
+    mergeNearRanges(ranges, merged);
+    ranges = merged;
     // Every section is read at the same rows, except a permuted one, whose
     // rows are scattered and so all of it.
     for (const auto& section : sections_) {
@@ -581,6 +584,7 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
     readUntransformedRanges(ranges, output);
   }
 
+
   // Groups nearby ranges and decodes each group's covering span once. A gap
   // between ranges is worth bridging exactly when it costs at most
   // kProbeCostInDecodedRows, since that is the cost of a separate read call
@@ -598,43 +602,9 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
       willRead(static_cast<uint32_t>(totalRows));
     }
     if (this->options_.viewDenseListSpanDecode && ranges.size() > 1 &&
-        totalRows > kViewChunkSize) {
-      // Encoding::Options::viewDenseListSpanDecode: a list this dense is
-      // nearly its covering span, so that span is decoded once, in the bulk
-      // path's chunks, and the ranges copied out of it.
-      const uint32_t spanStart = ranges.front().startRow;
-      const uint64_t span = ranges.back().endRow - spanStart;
-      if (totalRows * 4 >= span &&
-          span - totalRows <= ranges.size() * kProbeCostInDecodedRows) {
-        if (this->options_.storedOpenIndexBulkPercent != 0) {
-          const RowRange whole{spanStart, ranges.back().endRow};
-          for (const auto& section : sections_) {
-            section.view->willReadRanges({&whole, 1}, span);
-          }
-        }
-        // The span is what gets decoded, so the sections are told of it,
-        // as a bulk read of that many rows tells them.
-        willRead(static_cast<uint32_t>(span));
-        thread_local velox::raw_vector<physicalType> decoded;
-        decoded.resize(span);
-        readPhysicalBlock(spanStart, static_cast<uint32_t>(span), decoded.data());
-        const physicalType* const source = decoded.data() - spanStart;
-        for (const auto& range : ranges) {
-          const uint32_t count = range.numRows();
-          const physicalType* const from = source + range.startRow;
-          if (count <= 8) {
-            // A list this dense is mostly ranges of a few rows, for which a
-            // library copy costs more in its call than in its moves.
-            for (uint32_t i = 0; i < count; ++i) {
-              output[i] = from[i];
-            }
-          } else {
-            std::copy_n(from, count, output);
-          }
-          output += count;
-        }
-        return;
-      }
+        totalRows > kViewChunkSize &&
+        readDenseListBySpan(ranges, totalRows, output)) {
+      return;
     }
     if (this->options_.storedOpenIndexBulkPercent != 0) {
       // Sections in row order see the list itself, so one opened from a
@@ -1297,6 +1267,88 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
 
   // Sections that vary per row. Constant sections are folded into constantBits_
   // at construction and do not appear here.
+  // Encoding::Options::viewDenseListSpanDecode: kept out of line so the
+  // default read path above it compiles as it does without the option.
+  __attribute__((noinline)) bool readDenseListBySpan(
+      std::span<const RowRange> ranges,
+      uint64_t totalRows,
+      physicalType* output) const {
+    // Encoding::Options::viewDenseListSpanDecode: a list this dense is
+    // nearly its covering span, so that span is decoded once, in the bulk
+    // path's chunks, and the ranges copied out of it.
+    const uint32_t spanStart = ranges.front().startRow;
+    const uint64_t span = ranges.back().endRow - spanStart;
+    if (totalRows * 4 >= span &&
+        span - totalRows <= ranges.size() * kProbeCostInDecodedRows) {
+      if (this->options_.storedOpenIndexBulkPercent != 0) {
+        const RowRange whole{spanStart, ranges.back().endRow};
+        for (const auto& section : sections_) {
+          section.view->willReadRanges({&whole, 1}, span);
+        }
+      }
+      // The span is what gets decoded, so the sections are told of it,
+      // as a bulk read of that many rows tells them.
+      willRead(static_cast<uint32_t>(span));
+      // Decoded a few chunks at a time and copied out at once, so the
+      // decoded rows stay in cache and no span-sized buffer is touched.
+      constexpr uint32_t kDenseRows = 4 * kViewChunkSize;
+      thread_local velox::raw_vector<physicalType> decoded;
+      decoded.resize(kDenseRows);
+      const uint32_t spanEnd = ranges.back().endRow;
+      size_t next = 0;
+      for (uint32_t chunkStart = spanStart; chunkStart < spanEnd;
+           chunkStart += kDenseRows) {
+        const uint32_t chunkEnd = std::min(spanEnd, chunkStart + kDenseRows);
+        readPhysicalBlock(chunkStart, chunkEnd - chunkStart, decoded.data());
+        while (next < ranges.size() && ranges[next].startRow < chunkEnd) {
+          const uint32_t from = std::max(ranges[next].startRow, chunkStart);
+          const uint32_t to = std::min(ranges[next].endRow, chunkEnd);
+          if (from < to) {
+            const physicalType* const source =
+                decoded.data() + (from - chunkStart);
+            const uint32_t count = to - from;
+            if (count <= 8) {
+              // A list this dense is mostly ranges of a few rows, for
+              // which a library copy costs more in its call than in its
+              // moves.
+              for (uint32_t i = 0; i < count; ++i) {
+                output[i] = source[i];
+              }
+            } else {
+              std::copy_n(source, count, output);
+            }
+            output += count;
+          }
+          if (ranges[next].endRow > chunkEnd) {
+            break;
+          }
+          ++next;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // Ranges within a chunk of each other are named as one: the bytes between
+  // them are less than a page in most sections, and a list of a million short
+  // ranges would otherwise cost more to map than to read.
+  __attribute__((noinline)) static void mergeNearRanges(
+      std::span<const RowRange> ranges,
+      std::vector<RowRange>& merged) {
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      if (!merged.empty() &&
+          range.startRow <= merged.back().endRow + kViewChunkSize) {
+        merged.back().endRow = std::max(merged.back().endRow, range.endRow);
+      } else {
+        merged.push_back(range);
+      }
+    }
+  }
+
   std::vector<Section> sections_;
   physicalType constantBits_{0};
 };
