@@ -32,6 +32,7 @@
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/DriverSweep.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/ElemType.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/GatherTraceGen.h"
+#include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/HuffmanProbe.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/MeasureLoop.h"
 #include "velox/dwio/nimble/encodings/benchmarks/ml_id_compression/StorageBacking.h"
 
@@ -84,6 +85,14 @@ DEFINE_string(
     "and its stored indexes, merges spans closer than this many bytes into "
     "one contiguous read, and requests all of them before reading. A "
     "comma-separated list of gaps; empty, the default, adds no rows.");
+DEFINE_bool(
+    mlidc_huffman_probe,
+    false,
+    "Prints, for every Huffman stream of at least 10,000 symbols nested in "
+    "each target that builds an open state, its symbol count, alphabet size "
+    "and longest code, and the decode time per symbol of the reference "
+    "decoder and of huffman::Decoder (bulk, range reads of 64, 1,024 and "
+    "16,384 symbols, point reads). The gather cells still run.");
 DEFINE_bool(
     mlidc_storage_open,
     false,
@@ -271,6 +280,9 @@ int runBenchmark() {
       auto target = makeTargetOrSkip<Elem>(enc, data, csv, kDriver, ds.name);
       if (target == nullptr) {
         continue;
+      }
+      if (FLAGS_mlidc_huffman_probe && target->buildsAccessStructure()) {
+        probeHuffmanStreams(*target, ds.name + " " + enc.name);
       }
 
       // Block codecs decompress everything per read; cap their iterations so

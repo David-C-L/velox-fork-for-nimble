@@ -163,6 +163,11 @@ class Encoding {
     /// group.
     uint8_t storedOpenIndexBulkPercent{0};
 
+    /// Measurement only, reader side: decode Huffman streams one code at a
+    /// time from the nearest checkpoint, as before huffman::Decoder. Same
+    /// values either way.
+    bool huffmanReferenceDecoder{false};
+
     /// Block size for BlockBitPacking encoding. Determines how many rows
     /// are packed per block. Written to the stream header; the reader
     /// reads it back from the stream (self-describing).

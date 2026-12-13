@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "folly/container/F14Map.h"
+#include "velox/dwio/nimble/encodings/HuffmanDecoder.h"
 #include "velox/common/base/BitUtil.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
@@ -237,6 +238,9 @@ class HuffmanEncoding final
   uint32_t bitstreamBytes_{0};
   uint8_t tableLog_{0};
   uint32_t currentRow_{0};
+  // Encoding::Options::huffmanReferenceDecoder.
+  bool referenceDecoder_{false};
+  huffman::Decoder<physicalType, DecodeEntry> decoder_;
 };
 
 template <typename T>
@@ -302,11 +306,29 @@ HuffmanEncoding<T>::HuffmanEncoding(
   }
   bitstreamBytes_ = varint::readVarint32(&pos);
   bitstream_ = reinterpret_cast<const uint8_t*>(pos);
+  referenceDecoder_ = options.huffmanReferenceDecoder;
+  if (!referenceDecoder_) {
+    decoder_.init(
+        decodeTable_.data(),
+        tableLog_,
+        alphabet_.data(),
+        checkpoints_.data(),
+        checkpointCount,
+        bitstream_,
+        bitstreamBytes_,
+        this->rowCount_);
+  }
+  if (const auto& observer = huffman::streamObserver()) {
+    observer(data);
+  }
 }
 
 template <typename T>
 typename HuffmanEncoding<T>::physicalType HuffmanEncoding<T>::decodeValue(
     uint32_t row) const {
+  if (!referenceDecoder_) {
+    return decoder_.at(row);
+  }
   const uint32_t checkpoint = row / kCheckpointStride;
   uint32_t bitOffset = checkpoints_[checkpoint];
   uint32_t current = checkpoint * kCheckpointStride;
@@ -338,6 +360,11 @@ void HuffmanEncoding<T>::materialize(uint32_t rowCount, void* buffer) {
     return;
   }
   auto* output = static_cast<physicalType*>(buffer);
+  if (!referenceDecoder_) {
+    decoder_.range(currentRow_, rowCount, output);
+    currentRow_ += rowCount;
+    return;
+  }
 
   const uint32_t checkpoint = currentRow_ / kCheckpointStride;
   uint32_t bitOffset = checkpoints_[checkpoint];

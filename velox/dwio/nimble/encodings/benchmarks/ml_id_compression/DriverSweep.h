@@ -432,6 +432,7 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
   options.storedOpenIndex = FLAGS_mlidc_sis_stored_open_index;
   options.storedOpenIndexBulkPercent =
       static_cast<uint8_t>(FLAGS_mlidc_sis_bulk_fill_percent);
+  options.huffmanReferenceDecoder = FLAGS_mlidc_huffman_reference_decoder;
   tuning.selector.storedOpenIndex = FLAGS_mlidc_sis_stored_open_index;
   // Admission and the estimate guards decide whether a stream picks
   // SubIntSplit at all, so they stay on the options selection reads.

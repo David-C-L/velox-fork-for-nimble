@@ -97,6 +97,21 @@ class HuffmanEncodingView final : public TypedEncodingView<T> {
     bitstreamBytes_ = varint::readVarint32(&pos);
     bitstream_ = reinterpret_cast<const uint8_t*>(pos);
     NIMBLE_CHECK_EQ(pos + bitstreamBytes_, data.data() + data.size());
+    referenceDecoder_ = options.huffmanReferenceDecoder;
+    if (!referenceDecoder_) {
+      decoder_.init(
+          decodeTable_.data(),
+          tableLog_,
+          alphabet_.data(),
+          checkpoints_.data(),
+          checkpointCount,
+          bitstream_,
+          bitstreamBytes_,
+          this->rowCount_);
+    }
+    if (const auto& observer = huffman::streamObserver()) {
+      observer(data);
+    }
   }
 
   ~HuffmanEncodingView() override {
@@ -122,6 +137,9 @@ class HuffmanEncodingView final : public TypedEncodingView<T> {
 
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
+    if (!referenceDecoder_) {
+      return detail::castFromPhysicalType<T>(decoder_.at(index));
+    }
     const uint32_t checkpoint = index / HuffmanEncoding<T>::kCheckpointStride;
     uint32_t bitOffset = checkpoints_[checkpoint];
     uint32_t current = checkpoint * HuffmanEncoding<T>::kCheckpointStride;
@@ -147,6 +165,10 @@ class HuffmanEncodingView final : public TypedEncodingView<T> {
       const final {
     this->checkReadRange(offset, length);
     if (length == 0) {
+      return;
+    }
+    if (!referenceDecoder_) {
+      decoder_.range(offset, length, output);
       return;
     }
 
@@ -178,6 +200,9 @@ class HuffmanEncodingView final : public TypedEncodingView<T> {
   const uint8_t* bitstream_{nullptr};
   uint32_t bitstreamBytes_{0};
   uint8_t tableLog_{0};
+  // Encoding::Options::huffmanReferenceDecoder.
+  bool referenceDecoder_{false};
+  huffman::Decoder<physicalType, DecodeEntry> decoder_;
 };
 
 } // namespace facebook::nimble

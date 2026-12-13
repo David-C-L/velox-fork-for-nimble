@@ -118,6 +118,7 @@ DECLARE_bool(mlidc_sis_cost_model_v2);
 DECLARE_string(mlidc_sis_section_candidates);
 DECLARE_bool(mlidc_sis_stored_open_index);
 DECLARE_int32(mlidc_sis_bulk_fill_percent);
+DECLARE_bool(mlidc_huffman_reference_decoder);
 DECLARE_int64(mlidc_sis_planner_samples);
 DECLARE_string(mlidc_sis_pinned_boundaries);
 DECLARE_string(mlidc_sis_pinned_label);

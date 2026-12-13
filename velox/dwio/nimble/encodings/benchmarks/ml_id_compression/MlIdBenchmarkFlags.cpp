@@ -277,6 +277,12 @@ DEFINE_bool(
     "runs, bucket counts every 1024 rows) that their views open from "
     "without decoding per-run or per-row state, and the split planner prices "
     "its bytes. Off, the default, leaves encoded bytes unchanged.");
+DEFINE_bool(
+    mlidc_huffman_reference_decoder,
+    false,
+    "Encoding::Options::huffmanReferenceDecoder: decode Huffman streams one "
+    "code at a time from the nearest checkpoint, as before huffman::Decoder. "
+    "Same values; for before/after measurements.");
 DEFINE_int32(
     mlidc_sis_bulk_fill_percent,
     0,
