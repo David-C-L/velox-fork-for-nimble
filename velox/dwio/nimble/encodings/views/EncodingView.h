@@ -210,7 +210,7 @@ class EncodingView {
   // for the first time (an open state filled as reads arrive), so filling
   // it takes a page fault per 2 MiB rather than per 4 KiB. A hint: ignored
   // where transparent huge pages are off.
-  static constexpr bool kAdviseHugePages = false;
+  static constexpr bool kAdviseHugePages = true;
   static void adviseHugePages(const void* data, size_t bytes) {
     constexpr uintptr_t kHugePage = uintptr_t{2} << 20;
     if (!kAdviseHugePages || bytes < 2 * kHugePage) {
