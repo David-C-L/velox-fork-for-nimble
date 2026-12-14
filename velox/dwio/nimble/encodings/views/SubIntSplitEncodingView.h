@@ -672,7 +672,16 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
       for (; rangeIndex <= groupLast; ++rangeIndex) {
         const uint32_t offset = ranges[rangeIndex].startRow;
         const uint32_t length = ranges[rangeIndex].numRows();
-        std::copy_n(staged + (offset - groupOffset), length, output);
+        const physicalType* const from = staged + (offset - groupOffset);
+        if (length <= 8) {
+          // Most ranges in a group are a few rows, for which a library copy
+          // costs more in its call than in its moves.
+          for (uint32_t i = 0; i < length; ++i) {
+            output[i] = from[i];
+          }
+        } else {
+          std::copy_n(from, length, output);
+        }
         output += length;
       }
     }
