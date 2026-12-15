@@ -19,8 +19,6 @@
 
 #include <glog/logging.h>
 
-#include "velox/dwio/nimble/common/SimdBitUnpack.h"
-
 namespace facebook::nimble {
 
 // Warning: do not change this function or lots of horrible data corruption
@@ -237,7 +235,7 @@ void bulkGet32Internal(
   // We first use the non-bulk method to align ourselves to a 64-element
   // boundary, then dispatch to the appropriate bit-width-specific code
   // for the 64-element loops, then finish with the non-bulk method.
-  uint64_t alignedStart = velox::bits::divRoundUp(start, 64) << 6;
+  const uint64_t alignedStart = velox::bits::divRoundUp(start, 64) << 6;
   if (start + length < alignedStart) {
     for (uint64_t i = start; i < start + length; ++i) {
       if constexpr (withBaseline) {
@@ -261,31 +259,7 @@ void bulkGet32Internal(
     }
     ++values;
   }
-  uint64_t loopCount = (length - (alignedStart - start)) >> 6;
-  uint64_t simdBlocks = 0;
-#ifdef __AVX2__
-  {
-    const uint32_t width = fixedBitArray.bitWidth();
-    if (width >= 1 && width <= simdunpack::kMaxWidth && loopCount > 0) {
-      const auto* first = reinterpret_cast<const uint8_t*>(
-          buffer + ((alignedStart * width) >> 3));
-      // The bytes a read of start + length elements may touch, as the
-      // buffer was sized with FixedBitArray::bufferSize().
-      const auto* limit = reinterpret_cast<const uint8_t*>(buffer) +
-          velox::bits::nbytes((start + length) * width) + 7;
-      const uint64_t steps =
-          simdunpack::stepsWithin(first, limit, width, loopCount * 8);
-      simdBlocks = steps / 8;
-      if (simdBlocks > 0) {
-        simdunpack::unpackSteps<T, withBaseline>(
-            first, width, simdBlocks * 8, values, baseline);
-        values += simdBlocks * 64;
-        alignedStart += simdBlocks * 64;
-        loopCount -= simdBlocks;
-      }
-    }
-  }
-#endif
+  const uint64_t loopCount = (length - (alignedStart - start)) >> 6;
   switch (fixedBitArray.bitWidth()) {
 #define BULK_GET32_SWITCH_CASE(bitWidth)                          \
   case bitWidth: {                                                \

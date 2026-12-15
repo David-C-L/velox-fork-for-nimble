@@ -72,7 +72,6 @@ add_executable(
   SentinelEncodingTest.cpp
   SharedDictionaryBuilderTest.cpp
   SharedDictionaryEncodingTest.cpp
-  SimdBitUnpackTest.cpp
   SimdForBitpackEncodingViewTest.cpp
   SliceEncodingTest.cpp
   SparseBoolEncodingViewTest.cpp
