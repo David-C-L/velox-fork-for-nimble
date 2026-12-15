@@ -19,6 +19,7 @@
 #include <array>
 
 #include "velox/dwio/nimble/common/Varint.h"
+#include "velox/dwio/nimble/common/SimdBitUnpack.h"
 #include "velox/dwio/nimble/encodings/SimdForBitpackEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingPrimitives.h"
 #include "velox/dwio/nimble/encodings/views/EncodingView.h"
@@ -91,6 +92,30 @@ class SimdForBitpackEncodingView final : public TypedEncodingView<T> {
     const auto* groupStart =
         reinterpret_cast<const uint32_t*>(header_.packedData) +
         static_cast<uint64_t>(groupIndex) * header_.bitWidth;
+#ifdef __AVX2__
+    if (groupIndex + 4 < header_.numGroups) {
+      const uint64_t after =
+          static_cast<uint64_t>(header_.numGroups - groupIndex - 1) *
+          header_.bitWidth * sizeof(uint32_t);
+      if constexpr (
+          isEightByteIntegralType<physicalType>() ||
+          isFourByteIntegralType<physicalType>()) {
+        if (simdunpack::unpackGroup32(
+                groupStart, header_.bitWidth, output, after)) {
+          return;
+        }
+      } else {
+        std::array<uint32_t, kGroupSize> wide;
+        if (simdunpack::unpackGroup32(
+                groupStart, header_.bitWidth, wide.data(), after)) {
+          for (uint32_t i = 0; i < kGroupSize; ++i) {
+            output[i] = static_cast<physicalType>(wide[i]);
+          }
+          return;
+        }
+      }
+    }
+#endif
     if constexpr (isEightByteIntegralType<physicalType>()) {
       facebook::velox::fastpforlib::fastunpack(
           groupStart, reinterpret_cast<uint64_t*>(output), header_.bitWidth);

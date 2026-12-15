@@ -27,6 +27,7 @@
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/common/SimdBitUnpack.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/encodings/common/Encoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -226,7 +227,8 @@ class SimdForBitpackEncoding final
       const char* packedData,
       uint8_t bitWidth,
       uint32_t groupIndex,
-      physicalType* output);
+      physicalType* output,
+      uint32_t numGroups = 0);
 
   static void
   packGroup(const physicalType* residuals, uint8_t bitWidth, uint32_t* output);
@@ -388,7 +390,8 @@ void SimdForBitpackEncoding<T>::unpackGroup(
     const char* packedData,
     uint8_t bitWidth,
     uint32_t groupIndex,
-    physicalType* output) {
+    physicalType* output,
+    uint32_t numGroups) {
   static_assert(
       isOneByteIntegralType<physicalType>() ||
           isTwoByteIntegralType<physicalType>() ||
@@ -397,6 +400,28 @@ void SimdForBitpackEncoding<T>::unpackGroup(
       "Unexpected SimdForBitpack physical type width.");
   const uint32_t* groupStart = reinterpret_cast<const uint32_t*>(packedData) +
       static_cast<uint64_t>(groupIndex) * bitWidth;
+#ifdef __AVX2__
+  // The SIMD kernel reads up to 16 bytes past the group; only groups with
+  // later groups behind them are certain to have those bytes.
+  if (numGroups != 0 && groupIndex + 4 < numGroups) {
+    const uint64_t after = static_cast<uint64_t>(numGroups - groupIndex - 1) *
+        bitWidth * sizeof(uint32_t);
+    if constexpr (isEightByteIntegralType<physicalType>() ||
+                  isFourByteIntegralType<physicalType>()) {
+      if (simdunpack::unpackGroup32(groupStart, bitWidth, output, after)) {
+        return;
+      }
+    } else {
+      std::array<uint32_t, kGroupSize> wide;
+      if (simdunpack::unpackGroup32(groupStart, bitWidth, wide.data(), after)) {
+        for (uint32_t i = 0; i < kGroupSize; ++i) {
+          output[i] = static_cast<physicalType>(wide[i]);
+        }
+        return;
+      }
+    }
+  }
+#endif
   if constexpr (isEightByteIntegralType<physicalType>()) {
     facebook::velox::fastpforlib::fastunpack(
         groupStart, reinterpret_cast<uint64_t*>(output), bitWidth);
@@ -507,7 +532,12 @@ template <typename T>
 void SimdForBitpackEncoding<T>::unpackGroup(
     uint32_t groupIndex,
     physicalType* output) const {
-  unpackGroup(header_.packedData, header_.bitWidth, groupIndex, output);
+  unpackGroup(
+      header_.packedData,
+      header_.bitWidth,
+      groupIndex,
+      output,
+      header_.numGroups);
 }
 
 template <typename T>

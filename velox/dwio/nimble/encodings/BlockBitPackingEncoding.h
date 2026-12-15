@@ -30,6 +30,7 @@
 #include "velox/dwio/nimble/common/Constants.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/FixedBitArray.h"
+#include "velox/dwio/nimble/common/SimdBitUnpack.h"
 #include "velox/dwio/nimble/common/Varint.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/compression/Compression.h"
@@ -788,6 +789,19 @@ void BlockBitPackingEncoding<T>::fullUnpack(
       input += bitWidth * 2;
     }
   } else if constexpr (isFourByteIntegralType<physicalType>()) {
+#ifdef __AVX2__
+    // Groups with at least four more groups behind them can use the SIMD
+    // kernel, which reads up to 16 bytes past a group.
+    for (; currentRow + 5 * kGroupSize <= numRows && bitWidth <= 25;
+         currentRow += kGroupSize) {
+      simdunpack::unpackGroup32(
+          input,
+          bitWidth,
+          reinterpret_cast<uint32_t*>(output + currentRow),
+          64);
+      input += bitWidth * 4;
+    }
+#endif
     for (; currentRow + kGroupSize <= numRows; currentRow += kGroupSize) {
       velox::fastpforlib::fastunpack(
           reinterpret_cast<const uint32_t*>(input),
@@ -796,6 +810,17 @@ void BlockBitPackingEncoding<T>::fullUnpack(
       input += bitWidth * 4;
     }
   } else if constexpr (isEightByteIntegralType<physicalType>()) {
+#ifdef __AVX2__
+    for (; currentRow + 5 * kGroupSize <= numRows && bitWidth <= 25;
+         currentRow += kGroupSize) {
+      simdunpack::unpackGroup32(
+          input,
+          bitWidth,
+          reinterpret_cast<uint64_t*>(output + currentRow),
+          64);
+      input += bitWidth * 4;
+    }
+#endif
     for (; currentRow + kGroupSize <= numRows; currentRow += kGroupSize) {
       velox::fastpforlib::fastunpack(
           reinterpret_cast<const uint32_t*>(input),
