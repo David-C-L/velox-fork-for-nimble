@@ -408,9 +408,8 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   void readPhysical(uint32_t offset, uint32_t length, physicalType* output)
       const final {
     this->checkReadRange(offset, length);
-    const uint32_t window = this->options_.viewReadWindowRows;
-    if (window != 0 && length > window && !transformInfo_.anyTransform()) {
-      const RowRange whole{offset, offset + length};
+    const RowRange whole{offset, offset + length};
+    if (wantsWindows({&whole, 1}, length)) {
       readInWindows({&whole, 1}, output);
     } else {
       readResidualRange(offset, length, output);
@@ -599,13 +598,40 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   void readUntransformedRanges(
       std::span<const RowRange> ranges,
       physicalType* output) const {
-    const uint32_t window = this->options_.viewReadWindowRows;
-    if (window != 0 && !ranges.empty() &&
-        ranges.back().endRow - ranges.front().startRow > window) {
+    uint64_t rows = 0;
+    if (this->options_.viewReadWindowRows != 0) {
+      for (const auto& range : ranges) {
+        rows += range.numRows();
+      }
+    }
+    if (wantsWindows(ranges, rows)) {
       readInWindows(ranges, output);
       return;
     }
     readUntransformedRangesOnce(ranges, output);
+  }
+
+  // Whether a read of `ranges` (`rows` rows) goes through readInWindows():
+  // windows are on, the read spans more than one, it selects at least a
+  // quarter of its span (a sparse read loads few bytes, so there is little
+  // device time to hide), and no earlier windowed read covered it.
+  bool wantsWindows(std::span<const RowRange> ranges, uint64_t rows) const {
+    const uint32_t window = this->options_.viewReadWindowRows;
+    if (window == 0 || ranges.empty() || transformInfo_.anyTransform()) {
+      return false;
+    }
+    const uint32_t begin = ranges.front().startRow;
+    const uint32_t end = ranges.back().endRow;
+    if (end - begin <= window || rows * 4 < end - begin) {
+      return false;
+    }
+    const uint32_t first = begin / kViewChunkSize;
+    const uint32_t last = (end - 1) / kViewChunkSize;
+    if (windowedRows_.covers(first, last)) {
+      return false;
+    }
+    windowedRows_.add(first, last);
+    return true;
   }
 
   // Encoding::Options::viewReadWindowRows: reads `ranges` (ascending,
@@ -1492,6 +1518,10 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   }
 
   std::vector<Section> sections_;
+  // Rows (in kViewChunkSize units) a windowed read has covered: a later read
+  // inside them finds the open state filled and its bytes read, so it takes
+  // the plain path.
+  mutable detail::BulkSpan windowedRows_;
   physicalType constantBits_{0};
 };
 
