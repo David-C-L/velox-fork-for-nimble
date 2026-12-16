@@ -284,6 +284,29 @@ DEFINE_bool(
     "range list whose ranges lie close together (mean gap at most 64 rows, "
     "at least a quarter of the covering span selected) by decoding the "
     "covering span once and copying the ranges out. Off by default.");
+DEFINE_double(
+    mlidc_fp_packed_tags_max_extra_bits,
+    -1.0,
+    "Encoding::Options::frequencyPartitionPackedTagsMaxExtraBits: with "
+    "--mlidc_sis_stored_open_index, FrequencyPartition stores its tags packed "
+    "at ceil(log2(tiers + 1)) bits when that costs at most this many bits per "
+    "row over the nested-encoded tags. Negative, the default, never.");
+DEFINE_int32(
+    mlidc_sis_read_window_rows,
+    0,
+    "Encoding::Options::viewReadWindowRows: a SubIntSplit view reads a long "
+    "range list or range in windows of this many rows and requests the bytes "
+    "of the windows ahead (madvise WILLNEED) before decoding each. 0, the "
+    "default, is off.");
+DEFINE_int32(
+    mlidc_sis_read_ahead_windows,
+    2,
+    "Encoding::Options::viewReadAheadWindows: windows requested ahead of the "
+    "one being decoded under --mlidc_sis_read_window_rows.");
+DEFINE_int32(
+    mlidc_sis_read_ahead_request_kib,
+    128,
+    "Encoding::Options::viewReadAheadRequestBytes, in KiB.");
 DEFINE_bool(
     mlidc_huffman_reference_decoder,
     false,

@@ -163,6 +163,15 @@ class Encoding {
     /// group.
     uint8_t storedOpenIndexBulkPercent{0};
 
+    /// EXPERIMENTATION, writer side: with storedOpenIndex, a
+    /// FrequencyPartition stream stores its TierTagArray tags packed at
+    /// ceil(log2(tiers + 1)) bits per row, unencoded, when that costs at most
+    /// this many bits per row more than the nested-encoded tags, so a view
+    /// unpacks them in place rather than decoding a nested stream. Flagged in
+    /// the stream. Negative, the default, never packs; a large value always
+    /// does.
+    float frequencyPartitionPackedTagsMaxExtraBits{-1.0f};
+
     /// Measurement only, reader side: decode Huffman streams one code at a
     /// time from the nearest checkpoint, as before huffman::Decoder. Same
     /// values either way.
@@ -174,6 +183,23 @@ class Encoding {
     /// by decoding the covering span once and copying the ranges out, rather
     /// than group by group. Off by default.
     bool viewDenseListSpanDecode{false};
+
+    /// EXPERIMENTATION, reader side: when nonzero, a SubIntSplit view reads
+    /// a range list (or one range) longer than this many rows window by
+    /// window, and before decoding each window asks the OS to read ahead
+    /// (madvise WILLNEED) the bytes every section needs for the next
+    /// viewReadAheadWindows windows, so a cold read's device time overlaps
+    /// its decode. Views opened from a stored open index then judge
+    /// storedOpenIndexBulkPercent against the groups a hinted list spans
+    /// rather than the whole stream's. Zero, the default, is off.
+    uint32_t viewReadWindowRows{0};
+
+    /// Windows requested ahead of the one being decoded under
+    /// viewReadWindowRows.
+    uint32_t viewReadAheadWindows{2};
+
+    /// Most bytes one read-ahead request covers under viewReadWindowRows.
+    uint32_t viewReadAheadRequestBytes{128 * 1024};
 
     /// Block size for BlockBitPacking encoding. Determines how many rows
     /// are packed per block. Written to the stream header; the reader

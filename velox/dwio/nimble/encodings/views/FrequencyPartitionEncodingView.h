@@ -24,6 +24,10 @@
 #include <span>
 #include <vector>
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/FrequencyPartitionEncoding.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
@@ -112,6 +116,8 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
 
     std::string_view tagStream;
     std::string_view groupCountsStream;
+    uint8_t tagBits = 0;
+    bool packedTags = false;
     if (pos < end) {
       const auto formatVersion = encoding::read<uint8_t>(pos);
       const auto indexType =
@@ -119,9 +125,10 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       encoding::readUint32(pos); // Index payload bytes.
       if (formatVersion == FpEncoding::kFormatVersion &&
           indexType == FreqPartIndexType::TierTagArray) {
-        encoding::read<uint8_t>(pos); // Packed tag width, unused here.
+        tagBits = encoding::read<uint8_t>(pos);
         const auto flags = encoding::read<uint8_t>(pos);
         pos += 2; // Padding.
+        packedTags = (flags & FpEncoding::kPackedTagsFlag) != 0;
         tagStream = nextStream();
         if ((flags & FpEncoding::kTagGroupCountsFlag) != 0) {
           groupCountsStream = nextStream();
@@ -158,6 +165,14 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
           fallbackStream, this->pool_, options);
     }
     if (!groupCountsStream.empty()) {
+      if (packedTags) {
+        packedTags_ = tagStream;
+        tagBits_ = tagBits;
+        NIMBLE_CHECK(tagBits_ >= 1 && tagBits_ <= 8);
+        NIMBLE_CHECK_EQ(
+            packedTags_.size(),
+            (static_cast<uint64_t>(this->rowCount_) * tagBits_ + 7) / 8);
+      }
       openFromGroupCounts(
           tagStream, groupCountsStream, encodingFactory, partitionSizes);
     } else {
@@ -200,7 +215,17 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
             groupRanks_[last + 1][bucket]);
       }
     }
-    tags_->appendReadSpans(tagRanges, spans);
+    if (!packedTags_.empty()) {
+      for (const auto& range : tagRanges) {
+        this->appendPayloadSpan(
+            packedTags_,
+            static_cast<uint64_t>(range.startRow) * tagBits_ / 8,
+            (static_cast<uint64_t>(range.endRow) * tagBits_ + 7) / 8,
+            spans);
+      }
+    } else {
+      tags_->appendReadSpans(tagRanges, spans);
+    }
     for (uint32_t tier = 0; tier < numTiers_; ++tier) {
       const auto& info = tiers_[tier];
       if (info.keys == nullptr || bucketRanges[tier].empty()) {
@@ -399,10 +424,12 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     const uint32_t rowCount = this->rowCount_;
     const uint32_t numBlocks = (rowCount + kStride - 1) / kStride;
     numGroups_ = (rowCount + kGroupRows - 1) / kGroupRows;
-    tags_ = detail::createTypedEncodingViewOrMaterialized<uint32_t>(
-        tagStream, this->pool_, this->options_);
-    NIMBLE_CHECK_NOT_NULL(tags_);
-    NIMBLE_CHECK_EQ(tags_->rowCount(), rowCount);
+    if (packedTags_.empty()) {
+      tags_ = detail::createTypedEncodingViewOrMaterialized<uint32_t>(
+          tagStream, this->pool_, this->options_);
+      NIMBLE_CHECK_NOT_NULL(tags_);
+      NIMBLE_CHECK_EQ(tags_->rowCount(), rowCount);
+    }
 
     auto noStringBufferFactory = [](uint32_t) -> void* { return nullptr; };
     auto groupCounts = encodingFactory.create(
@@ -445,6 +472,12 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
     for (uint32_t group = 0; group < numGroups_; ++group) {
       groupStates_[group].store(0, std::memory_order_relaxed);
     }
+    if (kCacheable && this->options_.viewReadWindowRows != 0) {
+      cachedGroups_ = std::make_unique<std::atomic<uint8_t>[]>(numGroups_);
+      for (uint32_t group = 0; group < numGroups_; ++group) {
+        cachedGroups_[group].store(0, std::memory_order_relaxed);
+      }
+    }
     lazy_ = true;
   }
 
@@ -483,11 +516,117 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       groupStates_[group].store(kHeaderFilled, std::memory_order_release);
       return;
     }
+    if (!packedTags_.empty()) {
+      fillGroupFromPacked(group);
+      return;
+    }
     const uint32_t start = group * kGroupRows;
     const uint32_t rows = std::min(kGroupRows, this->rowCount_ - start);
     std::array<uint32_t, kGroupRows> wide;
     tags_->read(start, rows, wide.data());
     fillGroupFromTags(group, wide.data());
+  }
+
+  // Unpacks `count` tags of tagBits_ bits from `src` (byte aligned, `avail`
+  // bytes readable) into one byte each, eight at a time: the 8 * tagBits_
+  // bits of eight tags spread to one byte per tag, with BMI2's pdep where the
+  // CPU has it.
+  void unpackTags(
+      const uint8_t* src,
+      uint32_t count,
+      uint8_t* dst,
+      size_t avail) const {
+    const uint32_t bits = tagBits_;
+    const uint64_t mask = (uint64_t{1} << bits) - 1;
+    // Whole groups of eight whose 8-byte load stays inside the stream.
+    uint32_t whole = count / 8 * 8;
+    while (whole > 0 && (whole / 8 - 1) * bits + sizeof(uint64_t) > avail) {
+      whole -= 8;
+    }
+#if defined(__x86_64__)
+    static const bool kBmi2 = __builtin_cpu_supports("bmi2");
+    if (kBmi2) {
+      spreadBmi2(src, whole, bits, mask * uint64_t{0x0101010101010101}, dst);
+    } else {
+      spreadScalar(src, whole, bits, mask, dst);
+    }
+#else
+    spreadScalar(src, whole, bits, mask, dst);
+#endif
+    for (uint32_t i = whole; i < count; ++i) {
+      const uint64_t bit = static_cast<uint64_t>(i) * bits;
+      uint32_t window = src[bit / 8];
+      if (bit % 8 + bits > 8) {
+        window |= static_cast<uint32_t>(src[bit / 8 + 1]) << 8;
+      }
+      dst[i] = static_cast<uint8_t>((window >> (bit % 8)) & mask);
+    }
+  }
+
+  static void spreadScalar(
+      const uint8_t* src,
+      uint32_t count,
+      uint32_t bits,
+      uint64_t mask,
+      uint8_t* dst) {
+    for (uint32_t i = 0; i < count; i += 8) {
+      uint64_t word;
+      std::memcpy(&word, src + (i / 8) * bits, sizeof(word));
+      uint64_t spread = 0;
+      for (uint32_t j = 0; j < 8; ++j) {
+        spread |= ((word >> (j * bits)) & mask) << (8 * j);
+      }
+      std::memcpy(dst + i, &spread, sizeof(spread));
+    }
+  }
+
+#if defined(__x86_64__)
+  __attribute__((target("bmi2"))) static void spreadBmi2(
+      const uint8_t* src,
+      uint32_t count,
+      uint32_t bits,
+      uint64_t lanes,
+      uint8_t* dst) {
+    for (uint32_t i = 0; i < count; i += 8) {
+      uint64_t word;
+      std::memcpy(&word, src + (i / 8) * bits, sizeof(word));
+      const uint64_t spread = _pdep_u64(word, lanes);
+      std::memcpy(dst + i, &spread, sizeof(spread));
+    }
+  }
+#endif
+
+  // fillGroupFromTags() for packed tags: the group's tags are unpacked
+  // straight into its blocks. The caller holds the group's fill mutex.
+  void fillGroupFromPacked(uint32_t group) const {
+    auto* out = const_cast<uint8_t*>(blocks_.data()) +
+        static_cast<size_t>(group) * kGroupBlocks * kBlockBytes;
+    std::array<uint32_t, kMaxBuckets> counts = groupRanks_[group];
+    const uint32_t start = group * kGroupRows;
+    const uint32_t rows = std::min(kGroupRows, this->rowCount_ - start);
+    // kStride rows are a whole number of bytes at any width.
+    for (uint32_t done = 0; done < rows; done += kStride) {
+      std::memset(out, 0, kHeaderBytes);
+      std::memcpy(out, counts.data(), kMaxBuckets * sizeof(uint32_t));
+      auto* blockTags = out + kHeaderBytes;
+      const uint32_t count = std::min(kStride, rows - done);
+      const size_t at = static_cast<size_t>(start + done) * tagBits_ / 8;
+      unpackTags(
+          reinterpret_cast<const uint8_t*>(packedTags_.data()) + at,
+          count,
+          blockTags,
+          packedTags_.size() - at);
+      std::fill(blockTags + count, blockTags + kStride, kPadTag);
+      for (uint32_t bucket = 0; bucket <= numTiers_; ++bucket) {
+        counts[bucket] +=
+            countEqual(blockTags, count, static_cast<uint8_t>(bucket));
+      }
+      out += kBlockBytes;
+    }
+    NIMBLE_CHECK(
+        counts == groupRanks_[group + 1],
+        "FrequencyPartition tag-group counts do not match the tags.");
+    groupStates_[group].store(kGroupFilled, std::memory_order_release);
   }
 
   // Writes group `group`'s blocks from its decoded tags and marks it filled.
@@ -542,6 +681,13 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
                  kGroupFilled) {
         ++stop;
       }
+      if (!packedTags_.empty()) {
+        for (uint32_t at = group; at < stop; ++at) {
+          fillGroupFromPacked(at);
+        }
+        group = stop;
+        continue;
+      }
       const uint32_t start = group * kGroupRows;
       const uint32_t rows = std::min(this->rowCount_, stop * kGroupRows) - start;
       tags_->read(start, rows, wide.data());
@@ -570,13 +716,16 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
             first,
             last,
             numGroups_,
-            percent)) {
+            percent,
+            this->options_.viewReadWindowRows != 0)) {
       return;
     }
     // The nested streams are about to be read over the same groups.
     const RowRange rows{
         first * kGroupRows, std::min(this->rowCount_, (last + 1) * kGroupRows)};
-    tags_->willReadRanges({&rows, 1}, rows.numRows());
+    if (tags_ != nullptr) {
+      tags_->willReadRanges({&rows, 1}, rows.numRows());
+    }
     for (uint32_t bucket = 0; bucket <= numTiers_; ++bucket) {
       const RowRange ranks{
           groupRanks_[first][bucket], groupRanks_[last + 1][bucket]};
@@ -592,6 +741,51 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       }
     }
     bulkFill(first, last);
+    if (cachedGroups_ != nullptr) {
+      cacheGroups(first, last);
+    }
+  }
+
+  // Decodes groups [first, last] not yet in cache_ with the full-scan path
+  // (each bucket's values read in bulk), as a windowed reader's hint asks.
+  FOLLY_NOINLINE void cacheGroups(uint32_t first, uint32_t last) const {
+    if constexpr (kCacheable) {
+      std::lock_guard<std::mutex> lock{cacheMutex_};
+      if (cache_.size() != this->rowCount_) {
+        cache_.resize(this->rowCount_);
+        EncodingView::adviseHugePages(
+            cache_.data(), cache_.size() * sizeof(physicalType));
+      }
+      for (uint32_t group = first; group <= last;) {
+        if (cachedGroups_[group].load(std::memory_order_relaxed) != 0) {
+          ++group;
+          continue;
+        }
+        uint32_t stop = group + 1;
+        while (stop <= last &&
+               cachedGroups_[stop].load(std::memory_order_relaxed) == 0) {
+          ++stop;
+        }
+        const uint32_t start = group * kGroupRows;
+        const uint32_t rows =
+            std::min(this->rowCount_, stop * kGroupRows) - start;
+        scanRange(start, rows, cache_.data() + start);
+        for (; group < stop; ++group) {
+          cachedGroups_[group].store(1, std::memory_order_release);
+        }
+      }
+    }
+  }
+
+  // Whether cacheGroups() holds rows [offset, offset + length).
+  bool groupsCached(uint32_t offset, uint32_t length) const {
+    const uint32_t last = (offset + length - 1) / kGroupRows;
+    for (uint32_t group = offset / kGroupRows; group <= last; ++group) {
+      if (cachedGroups_[group].load(std::memory_order_acquire) == 0) {
+        return false;
+      }
+    }
+    return true;
   }
 
   uint8_t tagAt(uint32_t row) const {
@@ -735,6 +929,10 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
       } else {
         scanRange(offset, length, output);
       }
+      return;
+    }
+    if (cachedGroups_ != nullptr && groupsCached(offset, length)) {
+      std::copy_n(cache_.data() + offset, length, output);
       return;
     }
     ensureRows(offset, offset + length);
@@ -1062,6 +1260,10 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
   bool lazy_{false};
   uint32_t numGroups_{0};
   std::unique_ptr<TypedEncodingView<uint32_t>> tags_;
+  // Under FpEncoding::kPackedTagsFlag: the tags, tagBits_ bits each, read in
+  // place instead of through tags_.
+  std::string_view packedTags_;
+  uint8_t tagBits_{0};
   std::vector<std::array<uint32_t, kMaxBuckets>> groupRanks_;
   std::unique_ptr<std::atomic<uint8_t>[]> groupStates_;
   mutable std::array<std::mutex, kFillStripes> fillMutexes_;
@@ -1073,6 +1275,11 @@ class FrequencyPartitionEncodingView final : public TypedEncodingView<T> {
   mutable Vector<physicalType> cache_;
   mutable std::mutex cacheMutex_;
   mutable std::atomic<const physicalType*> cached_{nullptr};
+  // Under Encoding::Options::viewReadWindowRows, for a cacheable view opened
+  // from stored counts: groups whose values a windowed bulk hint decoded
+  // into cache_ (sized whole on first use) with the full-scan path, one flag
+  // per group. Null when off.
+  std::unique_ptr<std::atomic<uint8_t>[]> cachedGroups_;
   const uint32_t fullScanRows_;
 };
 

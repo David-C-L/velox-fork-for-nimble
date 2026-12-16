@@ -288,7 +288,8 @@ class DeltaEncodingView final : public TypedEncodingView<T> {
             first,
             last,
             numGroups_,
-            percent)) {
+            percent,
+            this->options_.viewReadWindowRows != 0)) {
       return;
     }
     const RowRange rows{

@@ -913,6 +913,96 @@ TEST_F(StoredOpenIndexTest, denseListSpanDecodeMatches) {
   }
 }
 
+// Reads in windows with read-ahead (viewReadWindowRows) must return what the
+// unwindowed read returns: range lists that cross window boundaries, a list
+// inside one window, and whole-range reads, with and without a stored index
+// and the bulk switch.
+TEST_F(StoredOpenIndexTest, windowedReadsMatch) {
+  constexpr uint32_t kRows = 120'000;
+  std::mt19937_64 rng{43};
+  nimble::Vector<uint64_t> column{pool_.get()};
+  uint64_t high = 0;
+  for (uint32_t row = 0; row < kRows; ++row) {
+    high += rng() % 4 == 0;
+    const uint64_t draw = rng() % 1000;
+    const uint64_t middle = draw < 700 ? draw % 2 : draw < 950 ? draw % 9 : draw;
+    column.push_back((high << 40) | (middle << 20) | (rng() & 0xfff));
+  }
+  const std::span<const uint64_t> rows{column.data(), column.size()};
+  std::vector<std::pair<uint32_t, uint32_t>> dense;
+  for (uint32_t at = 1'237; at + 2 < kRows - 911; at += 6) {
+    dense.emplace_back(at, 2);
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> sparse;
+  for (uint32_t at = 5; at + 2 < kRows; at += 700) {
+    sparse.emplace_back(at, 2);
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> longRuns;
+  for (uint32_t at = 333; at + 5'000 < kRows; at += 9'000) {
+    longRuns.emplace_back(at, 5'000);
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> inside{{70'001, 3}, {70'010, 40}};
+  for (const int mode : {0, 1, 2}) {
+    // 0: no stored index; 1: stored index; 2: stored index, packed tags.
+    const bool storedOpenIndex = mode != 0;
+    nimble::Encoding::Options options;
+    options.storedOpenIndex = storedOpenIndex;
+    options.frequencyPartitionPackedTagsMaxExtraBits = mode == 2 ? 64.0f : -1.0f;
+    auto tuning = nimble::subintsplit::kDefaultTuningConfig;
+    tuning.selector.storedOpenIndex = storedOpenIndex;
+    const auto serialized = nimble::test::
+        Encoder<nimble::SubIntSplitEncoding<uint64_t>>::encodeWithTuning(
+            *buffer_,
+            column,
+            tuning,
+            nimble::CompressionType::Uncompressed,
+            options,
+            /*realNestedSelection=*/true);
+    {
+      // The cursor decodes the same column, and packed tags are present
+      // exactly when asked for.
+      auto encoding = nimble::EncodingFactory().create(
+          *pool_, serialized, nullptr, options);
+      std::vector<uint64_t> decoded(kRows);
+      encoding->materialize(kRows, decoded.data());
+      EXPECT_TRUE(std::equal(decoded.begin(), decoded.end(), rows.begin()));
+      const auto described = encoding->debugString(0);
+      EXPECT_EQ(described.find("tags=Packed") != std::string::npos, mode == 2)
+          << described;
+    }
+    for (const uint8_t bulkPercent : {0, 50}) {
+      for (const uint32_t window : {0u, 1'000u, 4'096u, 65'536u}) {
+        for (const uint32_t ahead : {1u, 3u}) {
+          SCOPED_TRACE(fmt::format(
+              "mode={} bulkPercent={} window={} ahead={}",
+              mode,
+              bulkPercent,
+              window,
+              ahead));
+          options.viewDenseListSpanDecode = true;
+          options.storedOpenIndexBulkPercent = bulkPercent;
+          options.viewReadWindowRows = window;
+          options.viewReadAheadWindows = ahead;
+          for (const auto* list : {&dense, &sparse, &longRuns, &inside}) {
+            auto view =
+                nimble::createEncodingView(serialized, pool_.get(), options);
+            nimble::test::expectRangeListRead(*view, rows, *list);
+            nimble::test::expectRangeListRead(*view, rows, *list);
+          }
+          auto view =
+              nimble::createEncodingView(serialized, pool_.get(), options);
+          std::vector<uint64_t> out(kRows);
+          view->read(0, kRows, out.data());
+          EXPECT_TRUE(std::equal(out.begin(), out.end(), rows.begin()));
+          std::vector<uint64_t> part(50'000);
+          view->read(12'345, 50'000, part.data());
+          EXPECT_TRUE(std::equal(part.begin(), part.end(), rows.begin() + 12'345));
+        }
+      }
+    }
+  }
+}
+
 TEST_F(StoredOpenIndexTest, subIntSplitRoundTrips) {
   // A run-structured high field, a skewed middle field and a random low
   // field, so sections take RLE and FrequencyPartition among others.

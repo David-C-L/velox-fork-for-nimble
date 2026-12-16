@@ -242,7 +242,8 @@ class RLEEncodingView final : public TypedEncodingView<T> {
             first,
             last,
             numGroups,
-            percent)) {
+            percent,
+            this->options_.viewReadWindowRows != 0)) {
       return;
     }
     // The nested streams are about to be read over the same runs.

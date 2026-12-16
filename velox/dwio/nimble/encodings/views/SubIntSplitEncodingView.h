@@ -408,7 +408,13 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   void readPhysical(uint32_t offset, uint32_t length, physicalType* output)
       const final {
     this->checkReadRange(offset, length);
-    readResidualRange(offset, length, output);
+    const uint32_t window = this->options_.viewReadWindowRows;
+    if (window != 0 && length > window && !transformInfo_.anyTransform()) {
+      const RowRange whole{offset, offset + length};
+      readInWindows({&whole, 1}, output);
+    } else {
+      readResidualRange(offset, length, output);
+    }
     if (rowFrame_.active()) {
       subintsplit::addRowFrame(rowFrame_, offset, output, length);
     }
@@ -591,6 +597,133 @@ class SubIntSplitEncodingView final : public TypedEncodingView<T> {
   // instead. Groups are capped at kViewChunkSize rows so the staging buffer
   // stays in L1.
   void readUntransformedRanges(
+      std::span<const RowRange> ranges,
+      physicalType* output) const {
+    const uint32_t window = this->options_.viewReadWindowRows;
+    if (window != 0 && !ranges.empty() &&
+        ranges.back().endRow - ranges.front().startRow > window) {
+      readInWindows(ranges, output);
+      return;
+    }
+    readUntransformedRangesOnce(ranges, output);
+  }
+
+  // Encoding::Options::viewReadWindowRows: reads `ranges` (ascending,
+  // disjoint, untransformed) one window of rows at a time, in row order.
+  // Before each window is decoded, the bytes every section needs for the
+  // window viewReadAheadWindows ahead are requested, so the device reads
+  // them, in the order the decode consumes them, while this window decodes.
+  // Each window is then read as a list of its own, so the sections' bulk
+  // hints see the window. A range across a window boundary is read in two
+  // pieces; the list itself is not copied.
+  void readInWindows(std::span<const RowRange> ranges, physicalType* output)
+      const {
+    const uint32_t window = this->options_.viewReadWindowRows;
+    const uint32_t ahead =
+        std::max<uint32_t>(1, this->options_.viewReadAheadWindows);
+    // The windows that hold rows, as [first, last] range indices.
+    struct Window {
+      uint32_t begin;
+      uint32_t end;
+      size_t first;
+      size_t last;
+    };
+    std::vector<Window> windows;
+    for (size_t at = 0; at < ranges.size();) {
+      if (ranges[at].numRows() == 0) {
+        ++at;
+        continue;
+      }
+      const uint64_t begin =
+          std::max<uint64_t>(
+              ranges[at].startRow,
+              windows.empty() ? 0 : uint64_t{windows.back().end}) /
+          window * window;
+      const uint64_t end = begin + window;
+      // Ranges starting before `end` belong to this window.
+      const auto stop = std::partition_point(
+          ranges.begin() + at, ranges.end(), [end](const RowRange& range) {
+            return range.startRow < end;
+          });
+      const size_t last = static_cast<size_t>(stop - ranges.begin()) - 1;
+      windows.push_back(
+          {static_cast<uint32_t>(begin),
+           static_cast<uint32_t>(std::min<uint64_t>(end, ranges.back().endRow)),
+           at,
+           last});
+      // The last range continues into the next window when it crosses `end`.
+      at = ranges[last].endRow > end ? last : last + 1;
+    }
+    // Calls `visit` with the window's list in at most three parts: a head
+    // piece cut at the window's start, the ranges wholly inside, and a tail
+    // piece cut at its end.
+    const auto forEachPart = [&](const Window& w, const auto& visit) {
+      size_t first = w.first;
+      size_t last = w.last;
+      const RowRange& head = ranges[first];
+      if (head.startRow < w.begin || head.endRow > w.end) {
+        const RowRange piece{
+            std::max(head.startRow, w.begin), std::min(head.endRow, w.end)};
+        visit(std::span<const RowRange>{&piece, 1});
+        if (first == last) {
+          return;
+        }
+        ++first;
+      }
+      const RowRange& tail = ranges[last];
+      const bool cutTail = tail.endRow > w.end;
+      const size_t middleEnd = cutTail ? last : last + 1;
+      if (first < middleEnd) {
+        visit(ranges.subspan(first, middleEnd - first));
+      }
+      if (cutTail) {
+        const RowRange piece{tail.startRow, w.end};
+        visit(std::span<const RowRange>{&piece, 1});
+      }
+    };
+    std::vector<EncodingView::ByteSpan> spans;
+    const auto request = [&](const Window& w) {
+      uint64_t rows = 0;
+      uint32_t from = w.end;
+      uint32_t to = w.begin;
+      forEachPart(w, [&](std::span<const RowRange> part) {
+        for (const auto& range : part) {
+          rows += range.numRows();
+        }
+        from = std::min(from, part.front().startRow);
+        to = std::max(to, part.back().endRow);
+      });
+      // A dense window loads nearly all of its covering span's bytes, which
+      // are named far more cheaply as one range.
+      if (rows * 4 >= static_cast<uint64_t>(to - from)) {
+        const RowRange covering{from, to};
+        appendReadSpans({&covering, 1}, spans);
+      } else {
+        forEachPart(w, [&](std::span<const RowRange> part) {
+          appendReadSpans(part, spans);
+        });
+      }
+      EncodingView::adviseWillNeed(
+          spans, std::max<uint32_t>(4096, this->options_.viewReadAheadRequestBytes));
+    };
+    size_t requested = 0;
+    for (; requested < std::min<size_t>(ahead, windows.size()); ++requested) {
+      request(windows[requested]);
+    }
+    for (size_t w = 0; w < windows.size(); ++w) {
+      if (requested < windows.size()) {
+        request(windows[requested++]);
+      }
+      forEachPart(windows[w], [&](std::span<const RowRange> part) {
+        readUntransformedRangesOnce(part, output);
+        for (const auto& range : part) {
+          output += range.numRows();
+        }
+      });
+    }
+  }
+
+  void readUntransformedRangesOnce(
       std::span<const RowRange> ranges,
       physicalType* output) const {
     alignas(64) physicalType staged[kViewChunkSize];

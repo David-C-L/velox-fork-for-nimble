@@ -314,7 +314,8 @@ class MainlyConstantEncodingView final : public TypedEncodingView<T> {
             first,
             last,
             numBlocks,
-            percent)) {
+            percent,
+            this->options_.viewReadWindowRows != 0)) {
       return;
     }
     const RowRange rows{

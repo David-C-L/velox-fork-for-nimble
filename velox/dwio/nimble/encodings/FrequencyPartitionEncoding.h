@@ -131,6 +131,33 @@ class FrequencyPartitionEncoding
   /// Set in the first padding byte of the TierTagArray payload when the
   /// tag-group counts follow the tag stream.
   static constexpr uint8_t kTagGroupCountsFlag = 1;
+  /// Set in the same byte when the tag stream is the tags packed LSB-first at
+  /// tagBits per row (Encoding::Options::frequencyPartitionPackedTagsMaxExtraBits)
+  /// instead of a nested encoding. Written only with kTagGroupCountsFlag.
+  static constexpr uint8_t kPackedTagsFlag = 2;
+
+  /// The tags packed LSB-first at `tagBits` bits per row.
+  static std::string packTags(
+      std::span<const uint32_t> tags,
+      uint8_t tagBits) {
+    std::string packed((tags.size() * tagBits + 7) / 8, '\0');
+    uint64_t acc = 0;
+    uint32_t accBits = 0;
+    size_t out = 0;
+    for (const uint32_t tag : tags) {
+      acc |= static_cast<uint64_t>(tag) << accBits;
+      accBits += tagBits;
+      while (accBits >= 8) {
+        packed[out++] = static_cast<char>(acc & 0xFF);
+        acc >>= 8;
+        accBits -= 8;
+      }
+    }
+    if (accBits > 0) {
+      packed[out] = static_cast<char>(acc & 0xFF);
+    }
+    return packed;
+  }
   // Upper bound on tiers: one per entry of the key-bit table
   // {1, 2, 4, 8, 16, 32}, which is what encode() fills.
   static constexpr uint32_t kMaxTiers = 6;
@@ -792,6 +819,7 @@ class FrequencyPartitionEncoding
   // for debugString().
   EncodingType tagEncodingType_{EncodingType::Trivial};
   bool hasTagGroupCounts_{false};
+  bool packedTags_{false};
   Vector<uint8_t> tagArray_;
   // Flattened [numBuckets x numSamplesPerBucket] table: tierRankSamples_
   // [t * numRankSamplesPerBucket_ + si] = count of tag==t in positions
@@ -989,7 +1017,14 @@ FrequencyPartitionEncoding<T>::FrequencyPartitionEncoding(
           const auto tagFlags = encoding::read<uint8_t>(pos);
           pos += 2; // skip alignment padding
           const uint32_t tagStreamBytes = encoding::readUint32(pos);
-          {
+          if ((tagFlags & kPackedTagsFlag) != 0) {
+            // Stored as this decoder holds them.
+            tagEncodingType_ = EncodingType::FixedBitWidth;
+            packedTags_ = true;
+            hasTagGroupCounts_ = (tagFlags & kTagGroupCountsFlag) != 0;
+            tagArray_.resize(tagStreamBytes);
+            std::memcpy(tagArray_.data(), pos, tagStreamBytes);
+          } else {
             auto tagEncoding = encodingFactory.create(
                 *this->pool_,
                 std::string_view(pos, tagStreamBytes),
@@ -1789,15 +1824,32 @@ std::string_view FrequencyPartitionEncoding<T>::encode(
             scopedBuffer.get(),
             options);
     const bool storeGroupCounts = options.storedOpenIndex && numTiers > 0;
+    // Packed tags when they cost at most the allowed bits per row over the
+    // nested encoding: a view then reads them in place.
+    std::string packedTags;
+    const float maxExtraBits = options.frequencyPartitionPackedTagsMaxExtraBits;
+    if (storeGroupCounts && maxExtraBits >= 0.0f && valueCount > 0) {
+      const double extraBits =
+          (static_cast<double>((static_cast<uint64_t>(valueCount) * tagBits + 7) / 8) -
+           static_cast<double>(serializedTags.size())) *
+          8.0 / valueCount;
+      if (extraBits <= maxExtraBits) {
+        packedTags = packTags(
+            std::span<const uint32_t>{tagValues.data(), valueCount}, tagBits);
+      }
+    }
+    const bool packed = !packedTags.empty();
+    const std::string_view tagStream =
+        packed ? std::string_view{packedTags} : serializedTags;
     indexPayload.push_back(static_cast<char>(tagBits));
-    indexPayload.push_back(
-        storeGroupCounts ? static_cast<char>(kTagGroupCountsFlag) : '\0');
+    indexPayload.push_back(static_cast<char>(
+        (storeGroupCounts ? kTagGroupCountsFlag : 0) |
+        (packed ? kPackedTagsFlag : 0)));
     indexPayload.resize(indexPayload.size() + 2, '\0');
-    const uint32_t nestedBytes = static_cast<uint32_t>(serializedTags.size());
+    const uint32_t nestedBytes = static_cast<uint32_t>(tagStream.size());
     const char* bc = reinterpret_cast<const char*>(&nestedBytes);
     indexPayload.insert(indexPayload.end(), bc, bc + 4);
-    indexPayload.insert(
-        indexPayload.end(), serializedTags.begin(), serializedTags.end());
+    indexPayload.insert(indexPayload.end(), tagStream.begin(), tagStream.end());
     if (storeGroupCounts) {
       // Each tier's rows per group of kTagGroupRows rows, from which a view
       // has every bucket's rank at a group's first row without decoding the
@@ -1982,7 +2034,8 @@ std::string FrequencyPartitionEncoding<T>::debugString(int offset) const {
   if (indexType_ == FreqPartIndexType::TierTagArray) {
     log += fmt::format(
         ", tags={}{}",
-        toString(tagEncodingType_),
+        packedTags_ ? fmt::format("Packed{}", tagBits_)
+                    : std::string(toString(tagEncodingType_)),
         hasTagGroupCounts_ ? "+groupCounts" : "");
   }
 

@@ -434,6 +434,14 @@ std::unique_ptr<NimbleBenchTargetBase<T>> makeTargetOrSkip(
       static_cast<uint8_t>(FLAGS_mlidc_sis_bulk_fill_percent);
   options.huffmanReferenceDecoder = FLAGS_mlidc_huffman_reference_decoder;
   options.viewDenseListSpanDecode = FLAGS_mlidc_sis_dense_span_decode;
+  options.frequencyPartitionPackedTagsMaxExtraBits =
+      static_cast<float>(FLAGS_mlidc_fp_packed_tags_max_extra_bits);
+  options.viewReadWindowRows =
+      static_cast<uint32_t>(FLAGS_mlidc_sis_read_window_rows);
+  options.viewReadAheadWindows =
+      static_cast<uint32_t>(FLAGS_mlidc_sis_read_ahead_windows);
+  options.viewReadAheadRequestBytes =
+      static_cast<uint32_t>(FLAGS_mlidc_sis_read_ahead_request_kib) * 1024;
   tuning.selector.storedOpenIndex = FLAGS_mlidc_sis_stored_open_index;
   // Admission and the estimate guards decide whether a stream picks
   // SubIntSplit at all, so they stay on the options selection reads.

@@ -101,6 +101,10 @@ inline bool flagAffectsEncoding(const std::string& name) {
       "dry_run",
       "range_sizes",
       "range_offsets",
+      // Reader side only.
+      "mlidc_sis_read_window_rows",
+      "mlidc_sis_read_ahead_windows",
+      "mlidc_sis_read_ahead_request_kib",
   };
   for (const char* m : kMeasurementOnly) {
     if (name == m) {

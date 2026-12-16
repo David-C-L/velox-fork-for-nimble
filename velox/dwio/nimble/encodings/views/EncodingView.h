@@ -71,7 +71,8 @@ inline bool touchesGroupFraction(
     uint32_t firstGroup,
     uint32_t lastGroup,
     uint32_t numGroups,
-    uint32_t percent) {
+    uint32_t percent,
+    bool relativeToSpan = false) {
   if (percent == 0 || numGroups == 0 || lastGroup < firstGroup) {
     return false;
   }
@@ -79,8 +80,10 @@ inline bool touchesGroupFraction(
   const double draws = static_cast<double>(numRanges) +
       static_cast<double>(totalRows) / rowsPerGroup;
   const double touched = span * (1.0 - std::exp(-draws / span));
-  return touched * 100.0 >=
-      static_cast<double>(percent) * static_cast<double>(numGroups);
+  // A windowed reader (Encoding::Options::viewReadWindowRows) hints one
+  // window at a time, so the share is of the groups the window spans.
+  return touched * 100.0 >= static_cast<double>(percent) *
+      (relativeToSpan ? span : static_cast<double>(numGroups));
 }
 
 /// The span of index groups a view has decoded in one pass, so a repeated
@@ -222,6 +225,44 @@ class EncodingView {
     if (begin < end) {
       ::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
     }
+  }
+
+  // Asks the OS to read the pages behind `spans` ahead (MADV_WILLNEED) and
+  // returns at once: spans are sorted, those closer than kReadAheadGapBytes
+  // merged, and each request is at most `requestBytes`. On memory that no file backs, or that is
+  // resident, it costs only the calls. `spans` is consumed.
+  static constexpr size_t kReadAheadGapBytes = 64 * 1024;
+  static void adviseWillNeed(
+      std::vector<ByteSpan>& spans,
+      size_t requestBytes = 128 * 1024) {
+    if (spans.empty()) {
+      return;
+    }
+    std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
+      return a.data < b.data;
+    });
+    static const uintptr_t kPage = static_cast<uintptr_t>(::getpagesize());
+    const auto issue = [requestBytes](uintptr_t begin, uintptr_t end) {
+      begin &= ~(kPage - 1);
+      for (; begin < end; begin += requestBytes) {
+        ::madvise(
+            reinterpret_cast<void*>(begin),
+            std::min<uintptr_t>(requestBytes, end - begin),
+            MADV_WILLNEED);
+      }
+    };
+    auto begin = reinterpret_cast<uintptr_t>(spans.front().data);
+    auto end = begin + spans.front().size;
+    for (size_t i = 1; i < spans.size(); ++i) {
+      const auto at = reinterpret_cast<uintptr_t>(spans[i].data);
+      if (at > end + kReadAheadGapBytes) {
+        issue(begin, end);
+        begin = at;
+      }
+      end = std::max<uintptr_t>(end, at + spans[i].size);
+    }
+    issue(begin, end);
+    spans.clear();
   }
 
   // Appends bytes [begin, end) of `payload` (clamped to it) when the payload
