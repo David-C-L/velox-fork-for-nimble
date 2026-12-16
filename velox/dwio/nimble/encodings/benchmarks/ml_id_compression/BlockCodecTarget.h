@@ -198,6 +198,40 @@ class BlockCompressedTarget : public NimbleBenchTargetBase<T> {
     cachedBlock_ = kNoBlock;
   }
 
+  /// The byte ranges of the compressed payload a gather of `ranges` loads,
+  /// from the block directory and the range list alone, without decoding:
+  /// every block a range overlaps, once, in payload order. This is the block
+  /// arms' counterpart of EncodingView::appendReadSpans, so a reader can
+  /// request all of them up front. A single-block (whole-payload) arm names
+  /// its whole payload.
+  bool readSpans(
+      std::span<const nimble::RowRange> ranges,
+      std::vector<std::pair<const char*, size_t>>& spans) override {
+    if (blocks_.empty()) {
+      return true;
+    }
+    if (blocks_.size() == 1) {
+      spans.emplace_back(payload_.data(), payload_.size());
+      return true;
+    }
+    uint32_t lastBlock = kNoBlock;
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      const uint32_t first = range.startRow / blockSize_;
+      const uint32_t last = (range.endRow - 1) / blockSize_;
+      for (uint32_t block = std::max(first, lastBlock == kNoBlock ? first : lastBlock + 1);
+           block <= last;
+           ++block) {
+        const auto& entry = blocks_[block];
+        spans.emplace_back(payload_.data() + entry.offset, entry.size);
+        lastBlock = block;
+      }
+    }
+    return true;
+  }
+
   /// Stored bytes: the compressed blocks plus the block directory, since a
   /// reader cannot address a block without the directory.
   size_t payloadSize() const override {

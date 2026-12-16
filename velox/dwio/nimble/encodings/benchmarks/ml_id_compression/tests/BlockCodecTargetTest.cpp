@@ -236,6 +236,59 @@ TEST(BlockCodecTargetPropertyTest, decompressesOnlyOverlappedBlocks) {
   EXPECT_EQ(value, longData[99'999]);
 }
 
+// The block arms name the byte ranges a gather loads from their block
+// directory alone. Every payload byte outside those ranges is overwritten, and
+// the gather must still return the right values: it touches nothing else.
+TEST(BlockCodecTargetPropertyTest, readSpansNameEveryByteAGatherLoads) {
+  for (const auto codec : {Codec::kZstd, Codec::kOpenZL}) {
+    constexpr uint32_t kBlockSize = 64;
+    constexpr uint32_t kRows = 1'000;
+    const auto data = makeData<int64_t>(kRows);
+    auto target = encodeBlocks<int64_t>(codec, data, kBlockSize);
+    const std::vector<std::vector<nimble::RowRange>> lists{
+        {{0, 1}},
+        {{999, 1000}},
+        {{10, 12}, {13, 14}, {200, 203}, {640, 700}},
+        {{63, 65}, {64, 128}, {500, 501}, {998, 1000}},
+        {{0, kRows}},
+    };
+    for (const auto& ranges : lists) {
+      std::vector<std::pair<const char*, size_t>> spans;
+      ASSERT_TRUE(target->readSpans(ranges, spans));
+      // Fresh encode per list, so one list's poison does not leak into the next.
+      auto fresh = encodeBlocks<int64_t>(codec, data, kBlockSize);
+      std::vector<std::pair<const char*, size_t>> freshSpans;
+      ASSERT_TRUE(fresh->readSpans(ranges, freshSpans));
+      auto buffers = fresh->internalBuffers();
+      auto* payload = const_cast<char*>(
+          reinterpret_cast<const char*>(buffers[0].data()));
+      std::vector<bool> named(buffers[0].size(), false);
+      for (const auto& [begin, size] : freshSpans) {
+        for (size_t i = 0; i < size; ++i) {
+          named[begin - payload + i] = true;
+        }
+      }
+      for (size_t i = 0; i < named.size(); ++i) {
+        if (!named[i]) {
+          payload[i] = static_cast<char>(0xA5);
+        }
+      }
+      uint32_t total = 0;
+      for (const auto& range : ranges) {
+        total += range.numRows();
+      }
+      std::vector<int64_t> out(total);
+      fresh->skipThenMaterialize(ranges, out.data());
+      size_t next = 0;
+      for (const auto& range : ranges) {
+        for (uint32_t row = range.startRow; row < range.endRow; ++row) {
+          ASSERT_EQ(out[next++], data[row]) << "row " << row;
+        }
+      }
+    }
+  }
+}
+
 // Two ranges in one block cost one decompression within a single gather, and
 // nothing is cached across calls: the next call pays for its first block again.
 TEST(BlockCodecTargetPropertyTest, gatherReusesOneBlockButNotAcrossCalls) {
