@@ -100,6 +100,14 @@ DEFINE_bool(
     "streams a view decodes on open) from the device inside every timed "
     "gather, as a reader that opens the column cold; false keeps it in "
     "memory. Rows carry the suffix +open.");
+DEFINE_string(
+    mlidc_storage_interleave_rows,
+    "",
+    "With --mlidc_storage_dir, comma-separated window sizes in rows for the "
+    "ispan-<rows> modes: the span read's requests are issued window by window "
+    "in row order (each window's spans in file order) instead of all in file "
+    "order, so the device returns bytes in the order a row-major decode "
+    "consumes them. Span gap: the first --mlidc_storage_span_gap_bytes value.");
 DEFINE_int32(
     mlidc_storage_iters,
     3,
@@ -401,6 +409,9 @@ int runBenchmark() {
                 FLAGS_mlidc_storage_open && target->buildsAccessStructure();
             // Set for a span-read mode: the gap below which spans merge.
             std::optional<size_t> spanGap;
+            // Set for an ispan mode: rows per request window.
+            size_t interleaveRows = 0;
+            std::vector<nimble::RowRange> windowRanges;
             std::vector<std::pair<const char*, size_t>> spans;
             size_t spanReads = 0;
             size_t spanBytes = 0;
@@ -409,7 +420,40 @@ int runBenchmark() {
                 target->discardAccessStructure();
                 target->buildAccessStructure();
               }
-              if (spanGap.has_value()) {
+              if (spanGap.has_value() && interleaveRows > 0) {
+                spanReads = 0;
+                spanBytes = 0;
+                size_t next = 0;
+                const uint32_t end = ranges.back().endRow;
+                for (uint32_t w = ranges.front().startRow / interleaveRows *
+                         interleaveRows;
+                     w < end;
+                     w += interleaveRows) {
+                  const uint32_t wEnd = static_cast<uint32_t>(
+                      std::min<uint64_t>(end, uint64_t{w} + interleaveRows));
+                  windowRanges.clear();
+                  while (next < ranges.size() && ranges[next].startRow < wEnd) {
+                    const uint32_t from = std::max(ranges[next].startRow, w);
+                    const uint32_t to = std::min(ranges[next].endRow, wEnd);
+                    if (from < to) {
+                      windowRanges.push_back({from, to});
+                    }
+                    if (ranges[next].endRow > wEnd) {
+                      break;
+                    }
+                    ++next;
+                  }
+                  if (windowRanges.empty()) {
+                    continue;
+                  }
+                  spans.clear();
+                  target->readSpans(windowRanges, spans);
+                  spanReads += backing->prefetchSpans(spans, *spanGap);
+                  for (const auto& span : spans) {
+                    spanBytes += span.second;
+                  }
+                }
+              } else if (spanGap.has_value()) {
                 spans.clear();
                 target->readSpans(ranges, spans);
                 spanReads = backing->prefetchSpans(spans, *spanGap);
@@ -433,6 +477,7 @@ int runBenchmark() {
               std::string name;
               int advice;
               size_t ioBytes;
+              size_t interleaveRows = 0;
             };
             std::vector<StorageMode> modes{
                 {"fault-page", MADV_RANDOM, backing->pageSize()},
@@ -454,12 +499,24 @@ int runBenchmark() {
                      MADV_RANDOM,
                      static_cast<size_t>(gap)});
               }
+              const auto gaps =
+                  parseIntegerList(FLAGS_mlidc_storage_span_gap_bytes);
+              for (const auto rows :
+                   parseIntegerList(FLAGS_mlidc_storage_interleave_rows)) {
+                modes.push_back(
+                    {"ispan-" + std::to_string(rows),
+                     MADV_RANDOM,
+                     static_cast<size_t>(gaps.empty() ? 0 : gaps.front()),
+                     static_cast<size_t>(rows)});
+              }
             }
             for (const auto& mode : modes) {
               backing->advise(mode.advice);
-              spanGap = mode.name.rfind("span-", 0) == 0
+              spanGap = mode.name.rfind("span-", 0) == 0 ||
+                      mode.interleaveRows > 0
                   ? std::optional<size_t>{mode.ioBytes}
                   : std::nullopt;
+              interleaveRows = mode.interleaveRows;
               std::vector<int64_t> times;
               std::vector<int64_t> readBytes;
               for (int i = 0; i < FLAGS_mlidc_storage_iters; ++i) {
