@@ -2197,6 +2197,29 @@ std::vector<EncoderEntry<T>> buildDefaultEncoders() {
     encoders.push_back(std::move(entry));
   }
 
+  // The same cursor opened per read: a gather streams the column with skip
+  // and materialize instead of the view's indexed reads.
+  {
+    EncoderEntry<T> entry;
+    entry.name = "SIS/realNested+cold";
+    entry.family = "SubIntSplit";
+    entry.variant = "real_nested_cold";
+    entry.inventory = "full";
+    entry.isSequential = false;
+    entry.fastSkip = false;
+    entry.randomAccess = false;
+    entry.factory = [](const Vector<T>& data,
+                       const Encoding::Options& opts,
+                       const subintsplit::TuningConfig& tuning) {
+      auto impl =
+          std::make_unique<NimbleBenchTargetImpl<SubIntSplitEncoding<T>>>();
+      impl->target.encode(data, opts, tuning, /*realNestedSelection=*/true);
+      impl->target.setColdOpen(true);
+      return std::unique_ptr<NimbleBenchTargetBase<T>>(std::move(impl));
+    };
+    encoders.push_back(std::move(entry));
+  }
+
   // SubIntSplit with every section stored as its raw narrowed values
   // (Trivial), each section's stream handed to --mlidc_substream_compression.
   // With --mlidc_sis_openzl_pricing and OpenZL substream compression this is
