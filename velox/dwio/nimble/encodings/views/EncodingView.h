@@ -260,12 +260,32 @@ class EncodingView {
     return dataType_;
   }
 
+ public:
+  /// Called with every encoded stream of at most kOpenHintMaxBytes as its view
+  /// is constructed, when set. A reader on storage uses it to request the
+  /// stream's pages in one asynchronous read before the constructor starts
+  /// reading it page by page; the harness sets it for its span-read mode.
+  /// Not thread safe to set while views are being constructed.
+  static std::function<void(const char*, size_t)>& openReadHint() {
+    static std::function<void(const char*, size_t)> hint;
+    return hint;
+  }
+  static constexpr size_t kOpenHintMaxBytes = 512 * 1024;
+
  protected:
+  static std::string_view hintOpen(std::string_view data) {
+    const auto& hint = openReadHint();
+    if (hint && data.size() <= kOpenHintMaxBytes) {
+      hint(data.data(), data.size());
+    }
+    return data;
+  }
+
   EncodingView(
       std::string_view data,
       velox::memory::MemoryPool* pool,
       const Encoding::Options& options)
-      : data_{data},
+      : data_{hintOpen(data)},
         pool_{pool},
         options_{options},
         encodingType_{EncodingPrefix::encodingType(data)},

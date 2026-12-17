@@ -86,6 +86,13 @@ DEFINE_string(
     "one contiguous read, and requests all of them before reading. A "
     "comma-separated list of gaps; empty, the default, adds no rows.");
 DEFINE_bool(
+    mlidc_storage_span_open_hint,
+    true,
+    "In the span-read rows, requests each small encoded stream (at most 512 "
+    "KiB) in one asynchronous read as its view is constructed during the open "
+    "(EncodingView::openReadHint), instead of faulting its pages in one at a "
+    "time. Computed from the stream's own size, no measured footprint.");
+DEFINE_bool(
     mlidc_huffman_probe,
     false,
     "Prints, for every Huffman stream of at least 10,000 symbols nested in "
@@ -406,8 +413,15 @@ int runBenchmark() {
             size_t spanBytes = 0;
             const auto gatherOnce = [&] {
               if (reopen) {
+                if (spanGap.has_value() && FLAGS_mlidc_storage_span_open_hint) {
+                  EncodingView::openReadHint() = [&](const char* data,
+                                                      size_t size) {
+                    backing->prefetchSpans({{data, size}}, 0);
+                  };
+                }
                 target->discardAccessStructure();
                 target->buildAccessStructure();
+                EncodingView::openReadHint() = nullptr;
               }
               if (spanGap.has_value()) {
                 spans.clear();

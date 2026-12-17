@@ -699,6 +699,10 @@ TEST_F(StoredOpenIndexTest, readSpansCoverReads) {
       {"FOR",
        encodeForced(wide, nimble::EncodingType::FOR, allTrivial, true),
        &wide},
+      {"SimdForBitpack",
+       encodeForced(
+           wide, nimble::EncodingType::SimdForBitpack, allTrivial, true),
+       &wide},
       {"FrequencyPartition",
        encodeForced(
            skewed, nimble::EncodingType::FrequencyPartition, allTrivial, true),

@@ -40,6 +40,36 @@ class SimdForBitpackEncodingView final : public TypedEncodingView<T> {
     NIMBLE_CHECK_EQ(header_.rowCount, this->rowCount_);
   }
 
+  // Rows map to whole packed groups: a group is bitWidth 32-bit words.
+  void appendReadSpans(
+      std::span<const RowRange> ranges,
+      std::vector<EncodingView::ByteSpan>& spans) const final {
+    if (header_.bitWidth == 0) {
+      return;
+    }
+    const uint64_t groupBytes =
+        static_cast<uint64_t>(header_.bitWidth) * sizeof(uint32_t);
+    const std::string_view packed{
+        header_.packedData, header_.numGroups * groupBytes};
+    for (const auto& range : ranges) {
+      if (range.numRows() == 0) {
+        continue;
+      }
+      const auto first =
+          SimdForBitpackEncoding<T>::groupInfo(header_, range.startRow);
+      const auto last =
+          SimdForBitpackEncoding<T>::groupInfo(header_, range.endRow - 1);
+      if (!this->appendPayloadSpan(
+              packed,
+              first.groupIndex * groupBytes,
+              (last.groupIndex + 1) * groupBytes,
+              spans)) {
+        TypedEncodingView<T>::appendReadSpans(ranges, spans);
+        return;
+      }
+    }
+  }
+
  private:
   T readTypedAt(uint32_t index) const final {
     NIMBLE_CHECK_LT(index, this->rowCount_);
