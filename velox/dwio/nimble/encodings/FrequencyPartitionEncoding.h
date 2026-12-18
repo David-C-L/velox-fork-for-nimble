@@ -1540,21 +1540,49 @@ std::string_view FrequencyPartitionEncoding<T>::encode(
     for (const auto& value : firstOccurrences) {
       frequencyMap.emplace(value, counts[tableIndex(value)]);
     }
-  } else {
-    for (const auto& value : values) {
-      frequencyMap[value]++;
+  }
+  // Without a table, the map holds each value's first-occurrence index rather
+  // than its count, and every row keeps its value's index, so rows are placed
+  // in tiers below without a second lookup per row. The map receives the same
+  // keys in the same order as a counting map would, so it iterates in the same
+  // order, which the sort below reads ties from.
+  std::vector<uint32_t> countsByIndex;
+  std::vector<uint32_t> rowIndices;
+  if (!useTable) {
+    rowIndices.resize(valueCount);
+    for (uint32_t row = 0; row < valueCount; ++row) {
+      const auto [it, inserted] = frequencyMap.try_emplace(
+          values[row], static_cast<uint32_t>(countsByIndex.size()));
+      if (inserted) {
+        countsByIndex.push_back(0);
+      }
+      ++countsByIndex[it->second];
+      rowIndices[row] = it->second;
     }
   }
 
-  // Sort by frequency (descending)
-  std::vector<std::pair<physicalType, uint32_t>> freqVec;
-  freqVec.reserve(frequencyMap.size());
-  for (const auto& [value, freq] : frequencyMap) {
-    freqVec.emplace_back(value, freq);
+  // Sort by frequency (descending). The sort only compares counts, so carrying
+  // each value's index alongside leaves the order it produces unchanged.
+  struct RankedValue {
+    physicalType value;
+    uint32_t count;
+    uint32_t index;
+  };
+  std::vector<RankedValue> ranking;
+  ranking.reserve(frequencyMap.size());
+  for (const auto& [value, mapped] : frequencyMap) {
+    ranking.push_back(
+        useTable ? RankedValue{value, mapped, 0}
+                 : RankedValue{value, countsByIndex[mapped], mapped});
   }
-  std::sort(freqVec.begin(), freqVec.end(), [](const auto& a, const auto& b) {
-    return a.second > b.second;
+  std::sort(ranking.begin(), ranking.end(), [](const auto& a, const auto& b) {
+    return a.count > b.count;
   });
+  std::vector<std::pair<physicalType, uint32_t>> freqVec;
+  freqVec.reserve(ranking.size());
+  for (const auto& ranked : ranking) {
+    freqVec.emplace_back(ranked.value, ranked.count);
+  }
 
   const uint32_t uniqueCount = static_cast<uint32_t>(freqVec.size());
   constexpr uint32_t maxKeyBits = getMaxKeyBits();
@@ -1610,21 +1638,26 @@ std::string_view FrequencyPartitionEncoding<T>::encode(
   };
   constexpr uint32_t kUnassigned = std::numeric_limits<uint32_t>::max();
   std::vector<Assignment> assignmentTable;
-  folly::F14FastMap<physicalType, Assignment> assignmentMap;
+  // Without a table, each first-occurrence index's tier and key, from its
+  // rank: the tiers take the ranks in order.
+  std::vector<Assignment> assignmentByIndex;
   if (useTable) {
     assignmentTable.assign(kTableSize, Assignment{kUnassigned, 0});
+    for (size_t tierIdx = 0; tierIdx < tierAssignments.size(); ++tierIdx) {
+      const auto& dictionary = tierAssignments[tierIdx].dictionary;
+      for (size_t key = 0; key < dictionary.size(); ++key) {
+        assignmentTable[tableIndex(dictionary[key])] = Assignment{
+            static_cast<uint32_t>(tierIdx), static_cast<uint32_t>(key)};
+      }
+    }
   } else {
-    assignmentMap.reserve(valuesAssigned);
-  }
-  for (size_t tierIdx = 0; tierIdx < tierAssignments.size(); ++tierIdx) {
-    const auto& dictionary = tierAssignments[tierIdx].dictionary;
-    for (size_t key = 0; key < dictionary.size(); ++key) {
-      const Assignment assignment{
-          static_cast<uint32_t>(tierIdx), static_cast<uint32_t>(key)};
-      if (useTable) {
-        assignmentTable[tableIndex(dictionary[key])] = assignment;
-      } else {
-        assignmentMap.emplace(dictionary[key], assignment);
+    assignmentByIndex.assign(ranking.size(), Assignment{kUnassigned, 0});
+    size_t rank = 0;
+    for (size_t tierIdx = 0; tierIdx < tierAssignments.size(); ++tierIdx) {
+      const size_t tierSize = tierAssignments[tierIdx].dictionary.size();
+      for (size_t key = 0; key < tierSize; ++key, ++rank) {
+        assignmentByIndex[ranking[rank].index] = Assignment{
+            static_cast<uint32_t>(tierIdx), static_cast<uint32_t>(key)};
       }
     }
   }
@@ -1679,7 +1712,7 @@ std::string_view FrequencyPartitionEncoding<T>::encode(
   std::array<uint32_t, 8> cursors{};
   const auto placeRows = [&](const auto& assignmentOf) {
     for (uint32_t row = 0; row < valueCount; ++row) {
-      const Assignment assignment = assignmentOf(values[row]);
+      const Assignment assignment = assignmentOf(row);
       // kUnassigned is the largest tier index, so this names the fallback.
       const uint32_t tier = std::min(assignment.tier, numAssignedTiers);
       const uint32_t cursor = cursors[tier]++;
@@ -1691,15 +1724,12 @@ std::string_view FrequencyPartitionEncoding<T>::encode(
     }
   };
   if (useTable) {
-    placeRows([&](const physicalType& value) {
-      return assignmentTable[tableIndex(value)];
+    placeRows([&](uint32_t row) {
+      return assignmentTable[tableIndex(values[row])];
     });
   } else {
-    placeRows([&](const physicalType& value) {
-      const auto it = assignmentMap.find(value);
-      return it == assignmentMap.end() ? Assignment{kUnassigned, 0}
-                                       : it->second;
-    });
+    placeRows(
+        [&](uint32_t row) { return assignmentByIndex[rowIndices[row]]; });
   }
 
   // Partition offsets and sizes
