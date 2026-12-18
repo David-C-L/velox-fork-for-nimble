@@ -16,6 +16,8 @@
 #pragma once
 
 #include <array>
+#include <bit>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -855,47 +857,16 @@ std::string_view ForEncoding<T>::encode(
   Vector<physicalType> references(pool, header.numFrames);
   Vector<uint64_t> bitOffsets(pool, header.numFrames);
 
-  Vector<char> packedData(pool);
-  uint64_t bitBuffer = 0;
-  size_t bitBufferLen = 0;
-
-  auto writeBits = [&](uint64_t value, uint8_t numBits) {
-    size_t bitsToWrite = numBits;
-
-    while (bitsToWrite > 0) {
-      size_t spaceInBuffer = 64 - bitBufferLen;
-      size_t bitsThisRound = std::min(bitsToWrite, spaceInBuffer);
-
-      uint64_t mask =
-          (bitsThisRound == 64) ? ~0ULL : ((1ULL << bitsThisRound) - 1);
-      uint64_t chunk = value & mask;
-
-      bitBuffer |= (chunk << bitBufferLen);
-      bitBufferLen += bitsThisRound;
-
-      // Shifting by the full width (64) is undefined behavior, so guard it the
-      // same way as the mask computation above.
-      value = (bitsThisRound == 64) ? 0 : (value >> bitsThisRound);
-      bitsToWrite -= bitsThisRound;
-
-      while (bitBufferLen >= 8) {
-        packedData.push_back(static_cast<char>(bitBuffer & 0xFF));
-        bitBuffer >>= 8;
-        bitBufferLen -= 8;
-      }
-    }
-  };
-
+  // Every frame's reference and width first, so the packed size is known
+  // before any value is written and the values can be written into words
+  // allocated once, rather than appended a byte at a time.
   uint64_t totalBits = 0;
-
   for (uint32_t frameIdx = 0; frameIdx < header.numFrames; ++frameIdx) {
-    uint32_t frameStart = frameRowOffset(header, frameIdx);
-    uint32_t frameLength = frameRowCount(header, frameIdx);
-    uint32_t frameEnd = frameStart + frameLength;
+    const uint32_t frameStart = frameRowOffset(header, frameIdx);
+    const uint32_t frameEnd = frameStart + frameRowCount(header, frameIdx);
 
     physicalType minValue = values[frameStart];
     physicalType maxValue = values[frameStart];
-
     for (uint32_t i = frameStart; i < frameEnd; ++i) {
       minValue = std::min(minValue, values[i]);
       maxValue = std::max(maxValue, values[i]);
@@ -910,11 +881,25 @@ std::string_view ForEncoding<T>::encode(
     }
 
     const uint8_t bitWidth = minBitWidth(maxException);
-
     references[frameIdx] = minValue;
     bitWidths[frameIdx] = bitWidth;
-
     bitOffsets[frameIdx] = totalBits;
+    totalBits += static_cast<uint64_t>(frameEnd - frameStart) * bitWidth;
+  }
+
+  // Least significant bit first, each value at its frame's offset plus its
+  // position times the frame's width: the byte stream a bit writer emitting
+  // bytes as they fill would produce, little-endian words being that stream.
+  std::vector<uint64_t> packedWords(totalBits / 64 + 1, 0);
+  for (uint32_t frameIdx = 0; frameIdx < header.numFrames; ++frameIdx) {
+    const uint32_t frameStart = frameRowOffset(header, frameIdx);
+    const uint32_t frameEnd = frameStart + frameRowCount(header, frameIdx);
+    const physicalType minValue = references[frameIdx];
+    const uint8_t bitWidth = bitWidths[frameIdx];
+    if (bitWidth == 0) {
+      continue;
+    }
+    uint64_t bitPosition = bitOffsets[frameIdx];
     for (uint32_t i = frameStart; i < frameEnd; ++i) {
       uint64_t exception;
       if constexpr (std::is_signed_v<physicalType>) {
@@ -923,15 +908,20 @@ std::string_view ForEncoding<T>::encode(
       } else {
         exception = static_cast<uint64_t>(values[i] - minValue);
       }
-      writeBits(exception, bitWidth);
+      const uint64_t word = bitPosition >> 6;
+      const uint32_t shift = static_cast<uint32_t>(bitPosition & 63);
+      packedWords[word] |= exception << shift;
+      // Spills into the next word only when shift > 0, so the right shift
+      // below is never by 64.
+      if (shift + bitWidth > 64) {
+        packedWords[word + 1] |= exception >> (64 - shift);
+      }
+      bitPosition += bitWidth;
     }
-
-    totalBits += frameLength * bitWidth;
   }
-
-  if (bitBufferLen > 0) {
-    packedData.push_back(static_cast<char>(bitBuffer & 0xFF));
-  }
+  static_assert(std::endian::native == std::endian::little);
+  Vector<char> packedData(pool, (totalBits + 7) / 8);
+  std::memcpy(packedData.data(), packedWords.data(), packedData.size());
 
   ScopedEncodingBuffer scopedBuffer{pool, options.encodingBufferPool};
 
