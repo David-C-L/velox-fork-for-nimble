@@ -19,6 +19,7 @@
 #include "velox/dwio/nimble/common/Types.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <limits>
@@ -507,22 +508,57 @@ void Statistics<T, InputType>::populateMinMaxBlocks(uint16_t blockSize) const {
 template <typename T, typename InputType>
 void Statistics<T, InputType>::populateBucketCounts() const {
   using UnsignedT = typename std::make_unsigned<T>::type;
-  // Each bucket is the difference of two threshold counts, and a threshold
-  // count is a compare-and-sum over the rows that vectorises, unlike counting
-  // a bit width per row directly.
+  // Each bucket is the difference of two threshold counts. Below 64 bits a
+  // threshold count is a compare-and-sum over the rows that vectorises, unlike
+  // counting a bit width per row directly.
   const size_t numBuckets = sizeof(T) * 8 / 7 + 1;
   const auto base = static_cast<UnsignedT>(min());
   std::vector<uint64_t> reaching(numBuckets + 1, 0);
   reaching[0] = data_.size();
-  for (size_t bucket = 1; bucket < numBuckets; ++bucket) {
-    const auto threshold = static_cast<UnsignedT>(UnsignedT{1} << (7 * bucket));
-    uint64_t count{0};
-    for (size_t i = 0; i < data_.size(); ++i) {
-      const auto offset =
-          static_cast<UnsignedT>(static_cast<UnsignedT>(data_[i]) - base);
-      count += offset >= threshold;
+  if constexpr (sizeof(T) == 8) {
+    // 64-bit values cross nine thresholds, and a pass per threshold reads the
+    // stream nine times, so one pass counts each row's bit width instead; a
+    // threshold count is then the rows wider than it. Four tables avoid
+    // serialising consecutive increments to one counter. Narrower values cross
+    // few enough thresholds that the passes stay cheaper.
+    constexpr size_t kWidths = sizeof(T) * 8 + 1;
+    std::array<std::array<uint64_t, kWidths>, 4> widthCounts{};
+    const size_t size = data_.size();
+    const auto widthAt = [&](size_t i) {
+      return std::bit_width(
+          static_cast<UnsignedT>(static_cast<UnsignedT>(data_[i]) - base));
+    };
+    size_t i{0};
+    for (; i + 4 <= size; i += 4) {
+      ++widthCounts[0][widthAt(i)];
+      ++widthCounts[1][widthAt(i + 1)];
+      ++widthCounts[2][widthAt(i + 2)];
+      ++widthCounts[3][widthAt(i + 3)];
     }
-    reaching[bucket] = count;
+    for (; i < size; ++i) {
+      ++widthCounts[0][widthAt(i)];
+    }
+    for (size_t bucket = 1; bucket < numBuckets; ++bucket) {
+      // offset >= 2^(7 * bucket) exactly when its bit width exceeds 7 * bucket.
+      uint64_t count{0};
+      for (size_t width = 7 * bucket + 1; width < kWidths; ++width) {
+        count += widthCounts[0][width] + widthCounts[1][width] +
+            widthCounts[2][width] + widthCounts[3][width];
+      }
+      reaching[bucket] = count;
+    }
+  } else {
+    for (size_t bucket = 1; bucket < numBuckets; ++bucket) {
+      const auto threshold =
+          static_cast<UnsignedT>(UnsignedT{1} << (7 * bucket));
+      uint64_t count{0};
+      for (size_t i = 0; i < data_.size(); ++i) {
+        const auto offset =
+            static_cast<UnsignedT>(static_cast<UnsignedT>(data_[i]) - base);
+        count += offset >= threshold;
+      }
+      reaching[bucket] = count;
+    }
   }
   std::vector<uint64_t> bucketCounts(numBuckets);
   for (size_t bucket = 0; bucket < numBuckets; ++bucket) {
