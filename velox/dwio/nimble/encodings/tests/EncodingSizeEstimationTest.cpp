@@ -303,8 +303,13 @@ TEST_F(EncodingSizeEstimationTest, sizeLowerBoundNeverExceedsEstimate) {
     const std::span<const Physical> values{
         reinterpret_cast<const Physical*>(data.data()), data.size()};
     const auto stats = Statistics<Physical>::create(values);
-    for (const auto encodingType :
-         {EncodingType::MainlyConstant, EncodingType::Dictionary}) {
+    for (const auto encodingType : {
+           EncodingType::MainlyConstant,
+           EncodingType::Dictionary,
+#ifdef NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
+           EncodingType::FrequencyPartition,
+#endif
+         }) {
       SCOPED_TRACE(name + " " + std::string(toString(encodingType)));
       const auto bound = Est::estimateSizeLowerBound(
           encodingType, values, stats, defaultOptions_);
@@ -323,6 +328,14 @@ TEST_F(EncodingSizeEstimationTest, sizeLowerBoundNeverExceedsEstimate) {
       value = rng();
     }
     check(unique, "near-unique" + suffix);
+
+    // More distinct values than a 32-bit FrequencyPartition's tiers hold, so
+    // some of them are priced at full width.
+    std::vector<uint32_t> unique32(rows);
+    for (auto& value : unique32) {
+      value = static_cast<uint32_t>(rng());
+    }
+    check(unique32, "near-unique 32-bit" + suffix);
 
     for (const uint64_t common :
          {uint64_t{0}, uint64_t{1} << 40, ~uint64_t{0}}) {

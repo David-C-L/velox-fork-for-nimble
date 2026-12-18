@@ -403,6 +403,23 @@ class FrequencyPartitionEncoding
     payloadSize +=
         2 * (4 + TrivialEncoding<uint32_t>::estimateSize(tiersCreated + 1));
 
+    // Distinct values past the tiers' capacity never reach a tier, and each
+    // holds at least one row, so at least that many rows are priced at full
+    // width as estimateSize prices its fallback rows. Both sizes below only
+    // grow with the row count, so pricing fewer rows bounds them from below.
+    const uint64_t fallbackRowsLowerBound = distinctLowerBound - ranked;
+    if (fallbackRowsLowerBound > 0) {
+      payloadSize += 4 +
+          std::min(
+              TrivialEncoding<physicalType>::estimateSize(
+                  fallbackRowsLowerBound),
+              FixedBitWidthEncoding<physicalType>::estimateSize(
+                  fallbackRowsLowerBound,
+                  statistics.min(),
+                  statistics.max(),
+                  options));
+    }
+
     const auto indexType =
         static_cast<FreqPartIndexType>(options.frequencyPartitionIndex);
     if (indexType != FreqPartIndexType::NoIndex && tiersCreated > 0) {
