@@ -260,6 +260,12 @@ void Statistics<T, InputType>::populateRepeats(bool collectRunValues) const {
       maxRepeat_ = maxRepeat;
       consecutiveRepeatCount_ = runs;
       totalStringsRepeatLength_ = 0;
+      // Kept for runLengths(), which would otherwise rebuild the same lengths
+      // with a branch per row. An empty stream has no runs, which the single
+      // zero-length run above does not describe.
+      if (size > 0 && !runLengths_.has_value()) {
+        runLengths_.emplace(std::move(lengths));
+      }
       return;
     }
   }
