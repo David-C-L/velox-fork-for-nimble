@@ -309,7 +309,10 @@ class Statistics {
   }
 
   /// Low bits of the offsets from min that distinctLowerBound() tells apart.
-  static constexpr int kDistinctBoundBits{20};
+  /// 22 keeps the bitmap at 512 KiB, inside L2, while telling apart enough of
+  /// a near-unique wide section's values for selection's lower bounds to rule
+  /// out candidates priced by counting them.
+  static constexpr int kDistinctBoundBits{22};
 
   /// Returns one value per consecutive run in input order. The sequence is
   /// computed lazily and cached independently from aggregate repeat metrics.
