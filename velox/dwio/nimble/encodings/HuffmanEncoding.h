@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -517,18 +518,22 @@ std::string_view HuffmanEncoding<T>::encode(
   folly::F14FastMap<physicalType, uint32_t> symbolByValue;
   Vector<physicalType> alphabet{pool};
   Vector<uint32_t> frequencies{pool};
-  for (const auto value : values) {
-    auto [it, inserted] =
-        symbolByValue.emplace(value, static_cast<uint32_t>(alphabet.size()));
+  // Each row's symbol, kept from the counting pass so the bitstream is written
+  // without looking every row up in the map a second time.
+  Vector<uint32_t> rowSymbols{pool, values.size()};
+  for (size_t row = 0; row < values.size(); ++row) {
+    auto [it, inserted] = symbolByValue.emplace(
+        values[row], static_cast<uint32_t>(alphabet.size()));
     if (inserted) {
       if (alphabet.size() >= kMaxSymbols) {
         NIMBLE_INCOMPATIBLE_ENCODING(
             "Huffman encoding supports at most {} symbols", kMaxSymbols);
       }
-      alphabet.push_back(value);
+      alphabet.push_back(values[row]);
       frequencies.push_back(0);
     }
     ++frequencies[it->second];
+    rowSymbols[row] = it->second;
   }
   if (alphabet.size() < 2) {
     NIMBLE_INCOMPATIBLE_ENCODING(
@@ -613,29 +618,40 @@ std::string_view HuffmanEncoding<T>::encode(
     codes[symbol] = reverseBits(nextCode[lengths[symbol]]++, lengths[symbol]);
   }
 
+  // The stream's length follows from the frequencies, so the codes are written
+  // into words allocated once, least significant bit first, which as
+  // little-endian bytes is the stream a byte-at-a-time writer would produce.
+  uint64_t streamBits = 0;
+  for (size_t symbol = 0; symbol < alphabet.size(); ++symbol) {
+    streamBits += static_cast<uint64_t>(frequencies[symbol]) * lengths[symbol];
+  }
+  std::vector<uint64_t> streamWords(streamBits / 64 + 1, 0);
   Vector<uint32_t> checkpoints{pool};
-  Vector<uint8_t> bitstream{pool};
-  uint64_t bitBuffer = 0;
-  uint32_t bufferedBits = 0;
+  checkpoints.reserve(velox::bits::divRoundUp(values.size(), kCheckpointStride));
+  uint64_t bitPosition = 0;
   uint32_t totalBits = 0;
   for (size_t row = 0; row < values.size(); ++row) {
     if (row % kCheckpointStride == 0) {
       checkpoints.push_back(totalBits);
     }
-    const auto symbol = symbolByValue.at(values[row]);
-    bitBuffer |= static_cast<uint64_t>(codes[symbol]) << bufferedBits;
-    bufferedBits += lengths[symbol];
-    totalBits += lengths[symbol];
-    while (bufferedBits >= 8) {
-      bitstream.push_back(static_cast<uint8_t>(bitBuffer));
-      bitBuffer >>= 8;
-      bufferedBits -= 8;
+    const auto symbol = rowSymbols[row];
+    const auto code = static_cast<uint64_t>(codes[symbol]);
+    const uint32_t length = lengths[symbol];
+    const uint64_t word = bitPosition >> 6;
+    const uint32_t shift = static_cast<uint32_t>(bitPosition & 63);
+    streamWords[word] |= code << shift;
+    // Spills only when shift > 0, so the right shift is never by 64.
+    if (shift + length > 64) {
+      streamWords[word + 1] |= code >> (64 - shift);
     }
+    bitPosition += length;
+    totalBits += length;
   }
-  if (bufferedBits != 0) {
-    bitstream.push_back(static_cast<uint8_t>(bitBuffer));
-  }
-  bitstream.resize(bitstream.size() + 4, 0);
+  static_assert(std::endian::native == std::endian::little);
+  const size_t streamBytes = static_cast<size_t>((bitPosition + 7) / 8);
+  Vector<uint8_t> bitstream{pool, streamBytes + 4};
+  std::memcpy(bitstream.data(), streamWords.data(), streamBytes);
+  std::memset(bitstream.data() + streamBytes, 0, 4);
 
   uint32_t checkpointBytes = 0;
   uint32_t previousCheckpoint = 0;
